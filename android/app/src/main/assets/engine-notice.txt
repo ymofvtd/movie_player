@@ -1,0 +1,9 @@
+MyCinema uses the unmodified LibVLC for Android 3.7.8 library from VideoLAN.
+LibVLC is dynamically loaded and licensed under the GNU Lesser General Public
+License version 2.1. See LGPL-2.1.txt.
+
+Binary and package metadata:
+https://central.sonatype.com/artifact/org.videolan.android/libvlc-all/3.7.8
+
+Source and build scripts:
+https://code.videolan.org/videolan/libvlcjni

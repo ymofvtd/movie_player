@@ -9,6 +9,7 @@ public sealed class LibraryCatalog
     private readonly ILookup<long, LibraryItem> _children;
     private readonly ILookup<long, MediaFile> _files;
     private readonly Dictionary<string, MediaFile> _filesByPath;
+    private readonly Dictionary<long, MediaFile> _filesById;
     private readonly HashSet<long> _fillerEpisodes;
     private readonly Dictionary<long, IReadOnlyList<MediaFile>> _descendantFiles = new();
     private readonly FranchiseWatchOrder _franchises;
@@ -46,6 +47,7 @@ public sealed class LibraryCatalog
         _children = Items.Values.ToLookup(i => i.ParentId ?? 0);
         _files = files.ToLookup(f => f.LibraryItemId);
         _filesByPath = files.ToDictionary(f => PathKey(f.FilePath), StringComparer.OrdinalIgnoreCase);
+        _filesById = files.Where(f => f.IsAvailable).ToDictionary(f => f.Id);
         _fillerEpisodes = files.Where(f => f.IsAvailable &&
             Items.GetValueOrDefault(f.LibraryItemId)?.ItemType == LibraryItemType.Episode &&
             System.IO.Path.GetFileNameWithoutExtension(f.FilePath).Contains("[FILLER]", StringComparison.OrdinalIgnoreCase))
@@ -62,6 +64,7 @@ public sealed class LibraryCatalog
     public IReadOnlyList<LibraryItem> WatchOrder(long id) => _watchOrders.GetValueOrDefault(id) ?? [];
     public IEnumerable<LibraryItem> ShowEpisodes(long id) => _franchises.Episodes(id).Where(i => Items.ContainsKey(i.Id));
     public MediaFile? FindFile(string? path) => string.IsNullOrWhiteSpace(path) ? null : _filesByPath.GetValueOrDefault(PathKey(path));
+    public MediaFile? FindAvailableFile(long id) => _filesById.GetValueOrDefault(id);
     private static string PathKey(string path)
     {
         var value = System.IO.Path.GetFullPath(path);

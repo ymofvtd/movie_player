@@ -43,3 +43,7 @@ License text provenance:
 - `CommunityToolkit-MIT.md`: the restored CommunityToolkit.Mvvm 8.4.2 package.
 - Runtime licenses and notices: copied from the exact restored runtime packs
   recorded in the published application's runtime configuration.
+
+The Android companion bundles [LibVLC for Android 3.7.8](https://central.sonatype.com/artifact/org.videolan.android/libvlc-all/3.7.8)
+as unmodified, dynamically loaded libraries. Its LGPL 2.1 text is included in
+the APK. VideoLAN maintains the [Android bindings and build scripts](https://code.videolan.org/videolan/libvlcjni).

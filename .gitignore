@@ -8,3 +8,6 @@ TestResults/
 *.log
 **/__pycache__/
 *.pyc
+/android/.gradle/
+/android/**/build/
+/android/local.properties

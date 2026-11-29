@@ -1,0 +1,10 @@
+<resources>
+    <style name="Theme.MyCinema" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:fontFamily">sans</item>
+        <item name="android:colorAccent">#C6E69A</item>
+        <item name="android:windowBackground">#131713</item>
+        <item name="android:statusBarColor">#131713</item>
+        <item name="android:navigationBarColor">#131713</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

@@ -1,0 +1,4 @@
+<network-security-config>
+    <!-- MyCinema validates the destination as a literal private IPv4 address. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

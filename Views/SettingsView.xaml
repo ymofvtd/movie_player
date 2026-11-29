@@ -14,6 +14,28 @@
         </Style>
     </UserControl.Resources>
     <StackPanel>
+        <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20" DataContext="{Binding MobileStreaming}">
+            <StackPanel>
+                <TextBlock Text="Stream to Android" FontSize="20" FontWeight="SemiBold" />
+                <TextBlock Text="Connect your phone and PC to the same trusted home network. Keep MyCinema open while watching."
+                           TextWrapping="Wrap" Foreground="{DynamicResource SecondaryTextBrush}" Margin="0,10,0,0" />
+                <TextBlock Text="PC network" Margin="0,14,0,6" FontWeight="SemiBold" />
+                <ComboBox ItemsSource="{Binding Networks}" SelectedItem="{Binding SelectedNetwork}" DisplayMemberPath="Label"
+                          IsEnabled="{Binding IsStopped}" Style="{StaticResource LibraryComboStyle}" AutomationProperties.Name="PC network" />
+                <WrapPanel Margin="0,12,0,0">
+                    <Button Content="Start streaming" Command="{Binding StartCommand}" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,4" />
+                    <Button Content="Stop streaming" Command="{Binding StopCommand}" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,8,4" />
+                    <Button Content="Find networks" Command="{Binding FindNetworksCommand}" Style="{StaticResource SecondaryButtonStyle}" Margin="0,0,0,4" />
+                </WrapPanel>
+                <TextBlock Text="{Binding Status}" TextWrapping="Wrap" Margin="0,8,0,0" AutomationProperties.LiveSetting="Polite" />
+                <StackPanel Visibility="{Binding IsStreaming, Converter={StaticResource BooleanToVisibility}}">
+                    <TextBlock Text="PC address" FontWeight="SemiBold" Margin="0,12,0,4" />
+                    <TextBox Text="{Binding Address, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" AutomationProperties.Name="PC address" />
+                    <TextBlock Text="Access code" FontWeight="SemiBold" Margin="0,12,0,4" />
+                    <TextBox Text="{Binding Code, Mode=OneWay}" IsReadOnly="True" FontFamily="Consolas" AutomationProperties.Name="Access code" />
+                </StackPanel>
+            </StackPanel>
+        </Border>
         <Border Style="{StaticResource CardStyle}" Margin="0,0,0,20">
             <StackPanel>
                 <TextBlock Text="Appearance" FontSize="20" FontWeight="SemiBold" />

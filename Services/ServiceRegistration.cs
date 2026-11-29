@@ -41,6 +41,8 @@ public static class ServiceRegistration
         services.AddSingleton<PlayerViewModel>();
         services.AddSingleton<EpisodeSidebarViewModel>();
         services.AddSingleton<LibraryStore>();
+        services.AddSingleton<LanStreamingService>();
+        services.AddSingleton<MobileStreamingViewModel>();
         services.AddSingleton<MediaDetailsViewModel>();
         services.AddSingleton<HomeViewModel>();
         services.AddSingleton<SettingsViewModel>();

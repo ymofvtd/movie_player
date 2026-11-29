@@ -2,6 +2,17 @@
 
 A native, offline-first Windows application for a personal movie and TV library, built with C#, .NET 10, and WPF.
 
+## Watch on Android
+
+1. Install `MyCinema-Android.apk` on an Android 8.0 or newer phone. When Android asks, allow APK installation from the app you used to open the file.
+2. Connect your PC and phone to the same trusted home network. The PC can use Ethernet while the phone uses Wi-Fi.
+3. In Windows MyCinema, open **Settings → Stream to Android**. Select the PC's home network and choose **Start streaming**. If Windows Firewall prompts you, allow MyCinema on private networks.
+4. In Android MyCinema, enter the **PC address** and **Access code** shown on Windows. Tap **Connect**, then choose a movie or episode. Tap the video to show or hide playback controls.
+
+MyCinema streams files directly over the home network. Keep the Windows app open and the PC awake. A new code is created each time you start streaming. **Stop streaming** ends access from phones. The connection uses local HTTP, so use a network you trust. The Android app stores playback positions on the phone. Playback quality depends on the Wi-Fi connection and the phone's ability to decode the original video.
+
+To build the personal-install APK, use JDK 17 or 21 and Android SDK Platform 36. Set `ANDROID_HOME` to your SDK directory or configure `android/local.properties`, then run `.\android\gradlew.bat -p android :app:assembleDebug`. The APK is built at `android/app/build/outputs/apk/debug/app-debug.apk`.
+
 ## Current milestone
 
 **Phase 10 — Testing and Release is in progress.** The self-contained Windows x64 release installs to one permanent location. Release coverage includes a 10,000-video library, native decoding across common containers, resume across database/player restarts, and repeated video switching and engine disposal. License notices, exact dependency metadata, and a SHA-256 file manifest ship with the app.

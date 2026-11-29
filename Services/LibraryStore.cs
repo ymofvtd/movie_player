@@ -26,7 +26,16 @@ public sealed partial class LibraryStore : ObservableObject, IDisposable
         if (history is not null) history.Saved += OnHistorySaved;
         RefreshCommand = new AsyncRelayCommand(RefreshAsync);
     }
-    [ObservableProperty] private LibraryCatalog _catalog = new(LibrarySnapshot.Empty);
+    private LibraryCatalog _catalog = new(LibrarySnapshot.Empty);
+    public LibraryCatalog Catalog
+    {
+        get => Volatile.Read(ref _catalog);
+        private set
+        {
+            Volatile.Write(ref _catalog, value);
+            OnPropertyChanged(nameof(Catalog));
+        }
+    }
     [ObservableProperty] private bool _isLoading;
     [ObservableProperty] private bool _hasLoaded;
     [ObservableProperty] private string _errorMessage = "";

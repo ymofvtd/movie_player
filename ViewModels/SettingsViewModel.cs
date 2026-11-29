@@ -26,7 +26,7 @@ public sealed partial class SettingsViewModel : PageViewModel
 
     public SettingsViewModel(IApplicationPaths paths, ILibraryRepository library, ILibraryScannerService scanner,
         IUiDispatcher dispatcher, ILogger<SettingsViewModel> logger, ISettingsService? settings = null,
-        PlaybackPreferencesState? playbackPreferences = null)
+        PlaybackPreferencesState? playbackPreferences = null, MobileStreamingViewModel? mobileStreaming = null)
         : base("Settings", "Your cinema, on your computer.")
     {
         _paths = paths;
@@ -36,6 +36,7 @@ public sealed partial class SettingsViewModel : PageViewModel
         _logger = logger;
         _settings = settings;
         _playbackPreferences = playbackPreferences;
+        MobileStreaming = mobileStreaming;
         SaveAppearanceCommand = new AsyncRelayCommand(SaveAppearanceAsync, () => _settings is not null);
         SavePlaybackPreferencesCommand = new AsyncRelayCommand(SavePlaybackPreferencesAsync, () => _settings is not null);
         ScanCommand = new AsyncRelayCommand(ScanAsync);
@@ -50,6 +51,7 @@ public sealed partial class SettingsViewModel : PageViewModel
     public string Version => typeof(SettingsViewModel).Assembly.GetName().Version?.ToString(3) ?? "Unknown";
     public string ApplicationDataDirectory => _paths.RootDirectory;
     public string LogsDirectory => _paths.LogsDirectory;
+    public MobileStreamingViewModel? MobileStreaming { get; }
     public IAsyncRelayCommand ScanCommand { get; }
     public IRelayCommand CancelScanCommand { get; }
     public IAsyncRelayCommand SaveAppearanceCommand { get; }
@@ -88,6 +90,7 @@ public sealed partial class SettingsViewModel : PageViewModel
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
+        MobileStreaming?.FindNetworks();
         if (_settings is not null)
         {
             var settings = await _settings.LoadAsync(cancellationToken);
@@ -230,6 +233,7 @@ public sealed partial class SettingsViewModel : PageViewModel
     public async Task CancelAndWaitAsync()
     {
         ScanCommand.Cancel();
+        if (MobileStreaming is not null) await MobileStreaming.ShutDownAsync();
         if (ScanCommand.ExecutionTask is { } task) await task;
         if (SaveAppearanceCommand.ExecutionTask is { } save) await save;
         if (SavePlaybackPreferencesCommand.ExecutionTask is { } savePlayback) await savePlayback;

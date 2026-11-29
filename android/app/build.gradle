@@ -1,0 +1,37 @@
+plugins {
+    id 'com.android.application' version '8.13.2'
+}
+
+android {
+    namespace 'local.mycinema.android'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'local.mycinema.android'
+        minSdk 26
+        targetSdk 36
+        versionCode 1
+        versionName '1.0'
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    // Compress the four native ABIs for a smaller sideload package.
+    packaging.jniLibs.useLegacyPackaging = true
+
+    // Include the bundled native engine's license in the installed APK.
+    sourceSets.main.assets.srcDir(layout.buildDirectory.dir('generated/engine-license'))
+}
+
+tasks.register('copyEngineLicense', Copy) {
+    from '../../licenses/LGPL-2.1.txt'
+    into layout.buildDirectory.dir('generated/engine-license')
+}
+tasks.named('preBuild').configure { dependsOn 'copyEngineLicense' }
+
+dependencies {
+    implementation 'org.videolan.android:libvlc-all:3.7.8'
+}
