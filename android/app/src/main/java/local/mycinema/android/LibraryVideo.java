@@ -7,7 +7,8 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 
-record LibraryVideo(long id, String title, String type, String details, String searchText, long posterId) {
+record LibraryVideo(long id, String title, String type, String details, String searchText, long posterId,
+                    long resumePositionMs, boolean isCompleted) {
     static LibraryVideo fromJson(JSONObject video) throws JSONException {
         String title = video.getString("title");
         String type = video.getString("type");
@@ -27,6 +28,7 @@ record LibraryVideo(long id, String title, String type, String details, String s
         if (!video.isNull("edition")) details.add(video.getString("edition"));
         String line = String.join(" · ", details);
         return new LibraryVideo(video.getLong("id"), title, type, line,
-                (title + " " + line).toLowerCase(Locale.ROOT), video.optLong("posterId"));
+                (title + " " + line).toLowerCase(Locale.ROOT), video.optLong("posterId"),
+                video.optLong("resumePositionMs"), video.optBoolean("isCompleted"));
     }
 }

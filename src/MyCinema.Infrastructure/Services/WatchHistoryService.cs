@@ -5,6 +5,8 @@ using MyCinema.Core.Playback;
 
 namespace MyCinema.Infrastructure.Services;
 
+public sealed record SharedWatchProgress(long Revision, PlaybackProgress? Progress);
+
 /// <summary>Serializes progress writes independently of native callbacks and the WPF lifetime.</summary>
 public sealed class WatchHistoryService : IDisposable
 {
@@ -15,12 +17,15 @@ public sealed class WatchHistoryService : IDisposable
     private readonly ILogger<WatchHistoryService> _logger;
     private readonly TimeProvider _clock;
     private readonly object _gate = new();
+    // Accessed only on the write queue. Revisions also advance on resets that delete a row.
+    private readonly Dictionary<long, (long Revision, bool FromPhone)> _progressRevisions = new();
     private Task _pending = Task.CompletedTask;
     private PlaybackSnapshot? _latest;
     private PlaybackSnapshot? _advancingFrom;
     private long _revision = -1;
     private long? _suppressedSession;
     private DateTimeOffset _lastSave;
+    private (long Session, long Position, long Duration, bool Ended)? _lastCheckpoint;
     private bool _disposed;
 
     public WatchHistoryService(IPlaybackService playback, ILibraryRepository library, IProgressRepository progress,
@@ -94,26 +99,97 @@ public sealed class WatchHistoryService : IDisposable
     private void EnqueueSave(PlaybackSnapshot snapshot, string? nextPath = null)
     {
         if (snapshot.FilePath is null || snapshot.DurationMs <= 0 || snapshot.State == PlaybackState.Opening) return;
+        var checkpoint = (snapshot.SessionId, snapshot.PositionMs, snapshot.DurationMs, snapshot.State == PlaybackState.Ended);
+        if (nextPath is null)
+        {
+            if (_lastCheckpoint == checkpoint) return;
+            _lastCheckpoint = checkpoint;
+        }
         _lastSave = _clock.GetUtcNow();
         Enqueue(async () =>
         {
-            // Unscanned files remain playable without inserting unrelated library records.
-            var file = await _library.FindFileAsync(snapshot.FilePath).ConfigureAwait(false);
-            if (file is null) return;
-            var existing = await _progress.GetAsync(file.Id).ConfigureAwait(false);
-            var completedByAdvancing = snapshot.PositionMs >= snapshot.DurationMs * 0.9 && nextPath is not null &&
-                await IsLaterSeriesItemAsync(file, nextPath).ConfigureAwait(false);
-            var now = _clock.GetUtcNow();
-            await _progress.SaveAsync(new PlaybackProgress
+            try
             {
-                MediaFileId = file.Id, PositionMs = PlaybackMath.ClampPosition(snapshot.PositionMs, snapshot.DurationMs),
-                DurationMs = snapshot.DurationMs, IsCompleted = snapshot.State == PlaybackState.Ended ||
-                    existing?.IsCompleted == true || completedByAdvancing,
-                LastPlayedUtc = now, UpdatedUtc = now
-            }).ConfigureAwait(false);
-            Warning = null;
-            Saved?.Invoke(this, EventArgs.Empty);
+                // Unscanned files remain playable without inserting unrelated library records.
+                var file = await _library.FindFileAsync(snapshot.FilePath).ConfigureAwait(false);
+                if (file is null) return;
+                var existing = await _progress.GetAsync(file.Id).ConfigureAwait(false);
+                if (nextPath is not null)
+                {
+                    if (existing?.IsCompleted == true || snapshot.PositionMs < snapshot.DurationMs * 0.9 ||
+                        !await IsLaterSeriesItemAsync(file, nextPath).ConfigureAwait(false)) return;
+                    var duration = existing?.DurationMs > 0 ? existing.DurationMs : snapshot.DurationMs;
+                    await SavePositionAsync(file.Id, existing?.PositionMs ?? snapshot.PositionMs, duration, true, existing).ConfigureAwait(false);
+                    return;
+                }
+                await SavePositionAsync(file.Id, snapshot.PositionMs, snapshot.DurationMs,
+                    snapshot.State == PlaybackState.Ended, existing).ConfigureAwait(false);
+            }
+            catch
+            {
+                lock (_gate)
+                    if (nextPath is null && _lastCheckpoint == checkpoint) _lastCheckpoint = null;
+                throw;
+            }
         });
+    }
+
+    public Task<SharedWatchProgress> ReadSharedProgressAsync(MediaFile file)
+    {
+        lock (_gate)
+        {
+            if (_latest is { } snapshot && string.Equals(snapshot.FilePath, file.FilePath, StringComparison.OrdinalIgnoreCase))
+                EnqueueSave(snapshot);
+            return EnqueueResult(async () => new SharedWatchProgress(_progressRevisions.GetValueOrDefault(file.Id).Revision,
+                await _progress.GetAsync(file.Id).ConfigureAwait(false)));
+        }
+    }
+
+    public async Task<PlaybackProgress?> GetPhoneProgressAsync(long fileId)
+    {
+        Task<PlaybackProgress?> pending;
+        lock (_gate)
+            pending = EnqueueResult(() => _progressRevisions.GetValueOrDefault(fileId).FromPhone
+                ? _progress.GetAsync(fileId)
+                : Task.FromResult<PlaybackProgress?>(null));
+        try { return await pending.ConfigureAwait(false); }
+        catch (Exception) { return null; } // Enqueue reports database failures to the player.
+    }
+
+    public Task<(bool Accepted, SharedWatchProgress State)> SaveSharedProgressAsync(long fileId, long expectedRevision,
+        long position, long duration, bool completed)
+    {
+        lock (_gate)
+            return EnqueueResult(async () =>
+            {
+                var revision = _progressRevisions.GetValueOrDefault(fileId).Revision;
+                var existing = await _progress.GetAsync(fileId).ConfigureAwait(false);
+                if (revision != expectedRevision)
+                    return (false, new SharedWatchProgress(revision, existing));
+                var saved = await SavePositionAsync(fileId, position, duration, completed, existing, fromPhone: true).ConfigureAwait(false);
+                return (true, new SharedWatchProgress(_progressRevisions[fileId].Revision, saved));
+            });
+    }
+
+    private async Task<PlaybackProgress> SavePositionAsync(long fileId, long position, long duration, bool completed,
+        PlaybackProgress? existing, bool fromPhone = false)
+    {
+        var now = _clock.GetUtcNow();
+        var saved = await _progress.SaveAsync(new PlaybackProgress
+        {
+            MediaFileId = fileId, PositionMs = PlaybackMath.ClampPosition(position, duration), DurationMs = duration,
+            IsCompleted = completed || existing?.IsCompleted == true, LastPlayedUtc = now,
+            UpdatedUtc = existing is not null && existing.UpdatedUtc > now ? existing.UpdatedUtc : now
+        }).ConfigureAwait(false);
+        NotifySaved(fileId, fromPhone);
+        return saved;
+    }
+
+    private void NotifySaved(long fileId, bool fromPhone = false)
+    {
+        _progressRevisions[fileId] = (_progressRevisions.GetValueOrDefault(fileId).Revision + 1, fromPhone);
+        Warning = null;
+        Saved?.Invoke(this, EventArgs.Empty);
     }
 
     private async Task<bool> IsLaterSeriesItemAsync(MediaFile previousFile, string nextPath)
@@ -150,6 +226,17 @@ public sealed class WatchHistoryService : IDisposable
         try { await operation().ConfigureAwait(false); }
         catch (Exception error) { ReportFailure(error); }
     }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default).Unwrap();
+
+    private Task<T> EnqueueResult<T>(Func<Task<T>> operation)
+    {
+        var completion = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Enqueue(async () =>
+        {
+            try { completion.SetResult(await operation().ConfigureAwait(false)); }
+            catch (Exception error) { completion.SetException(error); throw; }
+        });
+        return completion.Task;
+    }
 
     public Task FlushAsync()
     {
@@ -190,11 +277,11 @@ public sealed class WatchHistoryService : IDisposable
                         {
                             MediaFileId = fileId, DurationMs = duration,
                             PositionMs = watched.Value ? duration : existing?.IsCompleted == false ? existing.PositionMs : 0,
-                            IsCompleted = watched.Value, LastPlayedUtc = existing?.LastPlayedUtc ?? now, UpdatedUtc = now
+                            IsCompleted = watched.Value, LastPlayedUtc = existing?.LastPlayedUtc ?? now,
+                            UpdatedUtc = existing is not null && existing.UpdatedUtc > now ? existing.UpdatedUtc : now
                         }).ConfigureAwait(false);
                     }
-                    Warning = null;
-                    Saved?.Invoke(this, EventArgs.Empty);
+                    NotifySaved(fileId);
                 });
             }
             await pending.ConfigureAwait(false);

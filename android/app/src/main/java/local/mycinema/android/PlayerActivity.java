@@ -6,7 +6,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
 import android.content.Intent;
-import android.content.SharedPreferences;
 import android.content.pm.ActivityInfo;
 import android.content.res.Configuration;
 import android.graphics.Color;
@@ -19,6 +18,7 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
@@ -53,9 +53,13 @@ public final class PlayerActivity extends Activity {
     private AudioFocusRequest focusRequest;
     private boolean hasFocus;
     private String videoUrl;
-    private String progressKey;
-    private SharedPreferences progress;
+    private PlaybackHistory history;
     private long resumeAt;
+    private long knownDuration;
+    private long lastCheckpointAt;
+    private boolean active;
+    private boolean preparing;
+    private boolean waitingToPlay;
     private boolean ended;
     private boolean failed;
     private boolean dragging;
@@ -78,10 +82,10 @@ public final class PlayerActivity extends Activity {
         }
     };
 
-    static Intent intent(Context context, CinemaConnection connection, LibraryVideo video) {
+    static Intent intent(Context context, CinemaConnection connection, LibraryVideo video, boolean progressSync) {
         return new Intent(context, PlayerActivity.class)
                 .putExtra("address", connection.address()).putExtra("code", connection.code())
-                .putExtra("id", video.id()).putExtra("title", video.title());
+                .putExtra("id", video.id()).putExtra("title", video.title()).putExtra("progressSync", progressSync);
     }
 
     @Override protected void onCreate(Bundle state) {
@@ -91,9 +95,7 @@ public final class PlayerActivity extends Activity {
         long id = getIntent().getLongExtra("id", 0);
         String title = getIntent().getStringExtra("title");
         videoUrl = connection.videoUrl(id);
-        progressKey = connection.address() + "/" + id + "/" + title;
-        progress = getSharedPreferences("playback", MODE_PRIVATE);
-        resumeAt = progress.getLong(progressKey, 0);
+        history = new PlaybackHistory(this, connection, id, title, getIntent().getBooleanExtra("progressSync", false));
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         showPlayer(title);
         audio = getSystemService(AudioManager.class);
@@ -213,9 +215,34 @@ public final class PlayerActivity extends Activity {
         return button;
     }
 
+    private void prepareVideo() {
+        preparing = true;
+        message.setText("Loading saved progress…");
+        message.setVisibility(View.VISIBLE);
+        setPlayLabel("Play");
+        playPause.setEnabled(false);
+        history.load(position -> {
+            if (isFinishing() || isDestroyed()) return;
+            preparing = false;
+            playPause.setEnabled(true);
+            resumeAt = position;
+            waitingToPlay = true;
+            if (active) startVideo();
+        }, () -> {
+            if (isFinishing() || isDestroyed()) return;
+            preparing = false;
+            failed = true;
+            playPause.setEnabled(true);
+            message.setText("Could not load saved progress. Check that MyCinema is streaming, then tap Retry.");
+            setPlayLabel("Retry");
+        });
+    }
+
     private void startVideo() {
+        waitingToPlay = false;
         ended = false;
         failed = false;
+        knownDuration = 0;
         message.setText("Opening video…");
         message.setVisibility(View.VISIBLE);
         try {
@@ -237,6 +264,7 @@ public final class PlayerActivity extends Activity {
         switch (event.type) {
             case MediaPlayer.Event.Playing:
                 if (!playRequested) { player.pause(); return; }
+                lastCheckpointAt = SystemClock.elapsedRealtime();
                 message.setVisibility(View.GONE);
                 setPlayLabel("Pause");
                 break;
@@ -247,7 +275,8 @@ public final class PlayerActivity extends Activity {
                 ended = true;
                 playRequested = false;
                 releaseAudioFocus();
-                progress.edit().remove(progressKey).apply();
+                long duration = Math.max(knownDuration, player.getLength());
+                if (duration > 0) history.save(duration, duration, true);
                 setPlayLabel("Replay");
                 showControls(true);
                 break;
@@ -269,14 +298,34 @@ public final class PlayerActivity extends Activity {
     }
 
     private void togglePlayback() {
-        if (ended || failed || player == null) {
-            resumeAt = ended ? 0 : progress.getLong(progressKey, 0);
+        if (preparing) return;
+        if (waitingToPlay) {
             startVideo();
+        } else if (ended || failed || player == null) {
+            prepareVideo();
         } else if (playRequested) {
             pausePlayback();
         } else {
-            playWithFocus();
+            continuePlayback();
         }
+    }
+
+    private void continuePlayback() {
+        preparing = true;
+        playPause.setEnabled(false);
+        history.checkForNewProgress(position -> {
+            if (isFinishing() || isDestroyed()) return;
+            preparing = false;
+            playPause.setEnabled(true);
+            if (position >= 0) seekTo(position);
+            if (active) playWithFocus();
+        }, () -> {
+            if (isFinishing() || isDestroyed()) return;
+            preparing = false;
+            playPause.setEnabled(true);
+            message.setText("Could not check progress on your PC. Tap Play to try again.");
+            message.setVisibility(View.VISIBLE);
+        });
     }
 
     private void playWithFocus() {
@@ -295,9 +344,9 @@ public final class PlayerActivity extends Activity {
     private void pausePlayback() {
         if (!playRequested) return;
         playRequested = false;
+        saveProgress();
         if (player != null) player.pause();
         releaseAudioFocus();
-        saveProgress();
         setPlayLabel("Play");
         showControls(true);
     }
@@ -316,11 +365,15 @@ public final class PlayerActivity extends Activity {
     private void updateTimeline() {
         if (player == null || dragging) return;
         long duration = player.getLength();
+        if (duration > 0) knownDuration = duration;
         long position = Math.max(0, player.getTime());
         boolean seekable = !failed && !ended && duration > 0 && player.isSeekable();
         if (seekable && resumeAt > 0) {
             if (resumeAt < duration - 3000) seekTo(resumeAt);
             resumeAt = 0;
+        } else if (playRequested && position > 0 && SystemClock.elapsedRealtime() - lastCheckpointAt >= 10_000) {
+            saveProgress();
+            lastCheckpointAt = SystemClock.elapsedRealtime();
         }
         seek.setEnabled(seekable);
         backTen.setEnabled(seekable);
@@ -401,27 +454,30 @@ public final class PlayerActivity extends Activity {
 
     @Override protected void onResume() {
         super.onResume();
+        active = true;
         if (firstResume) {
             firstResume = false;
+            prepareVideo();
+        } else if (waitingToPlay) {
             startVideo();
         }
         ui.post(tick);
     }
 
     @Override protected void onPause() {
+        active = false;
         ui.removeCallbacks(tick);
-        saveProgress();
-        pausePlayback();
+        if (playRequested) pausePlayback();
+        else saveProgress();
         super.onPause();
     }
 
     private void saveProgress() {
-        if (player == null || ended || failed || resumeAt > 0) return;
+        if (player == null || ended || failed || preparing || resumeAt > 0) return;
         long duration = player.getLength();
         long position = player.getTime();
-        if (duration <= 0 || position < 0) return;
-        if (position >= 3000 && position < duration - 3000) progress.edit().putLong(progressKey, position).apply();
-        else progress.edit().remove(progressKey).apply();
+        if (duration <= 0 || position <= 0) return;
+        history.save(Math.min(position, duration), duration, false);
     }
 
     @Override protected void onDestroy() {
@@ -439,7 +495,7 @@ public final class PlayerActivity extends Activity {
 
     private int dp(float value) { return CinemaUi.dp(this, value); }
 
-    private String formatTime(long milliseconds) {
+    static String formatTime(long milliseconds) {
         long seconds = Math.max(0, milliseconds / 1000);
         return seconds >= 3600 ? String.format(Locale.ROOT, "%d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
                 : String.format(Locale.ROOT, "%d:%02d", seconds / 60, seconds % 60);

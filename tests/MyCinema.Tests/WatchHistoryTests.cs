@@ -1,4 +1,8 @@
 using System.IO;
+using System.Net;
+using System.Net.Http;
+using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using MyCinema.Core.Interfaces;
 using MyCinema.Core.Models;
@@ -102,6 +106,61 @@ public sealed class WatchHistoryTests : IDisposable
         Assert.Null(await Progress.GetAsync(_file.Id));
     }
 
+    [Fact]
+    public async Task WindowsAndAndroidShareResumeAndCompletionAndRejectStaleUpdates()
+    {
+        await SetupAsync();
+        var services = _services!;
+        var store = services.GetRequiredService<LibraryStore>();
+        await store.RefreshAsync();
+        var server = services.GetRequiredService<LanStreamingService>();
+        var session = await server.StartAsync(new LanNetwork("Loopback", IPAddress.Loopback, IPAddress.Parse("255.0.0.0")), 0);
+        var root = $"{session.Address}/v1/{session.Code}";
+        var endpoint = $"{root}/progress/{_file.Id}";
+        using var client = new HttpClient(new HttpClientHandler { UseProxy = false });
+
+        _playback.Emit(PlaybackState.Paused, _file.FilePath, 26_000);
+        var fromWindows = await client.GetFromJsonAsync<JsonElement>(endpoint);
+        Assert.Equal(26_000, fromWindows.GetProperty("resumePositionMs").GetInt64());
+        var initialRevision = fromWindows.GetProperty("revision").GetInt64();
+
+        using var fromAndroid = await UpdateAsync(initialRevision, 63_000);
+        Assert.Equal(HttpStatusCode.OK, fromAndroid.StatusCode);
+        await History.FlushAsync();
+        var player = services.GetRequiredService<PlayerViewModel>();
+        await player.PlayPauseCommand.ExecuteAsync(null);
+        Assert.Equal(63_000, _playback.SeekPosition);
+        await player.OpenLibraryFileCommand.ExecuteAsync(_file);
+        Assert.Equal(63_000, _playback.OpenPosition);
+
+        var state = await fromAndroid.Content.ReadFromJsonAsync<JsonElement>();
+        var resumeRevision = state.GetProperty("revision").GetInt64();
+        using var stale = await UpdateAsync(initialRevision, 29_000);
+        Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+        var staleState = await stale.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(63_000, staleState.GetProperty("positionMs").GetInt64());
+        using var complete = await UpdateAsync(resumeRevision, 100_000, complete: true);
+        Assert.Equal(HttpStatusCode.OK, complete.StatusCode);
+        Assert.True((await Progress.GetAsync(_file.Id))!.IsCompleted);
+        var completeState = await complete.Content.ReadFromJsonAsync<JsonElement>();
+        Assert.Equal(0, completeState.GetProperty("resumePositionMs").GetInt64());
+        var catalog = await client.GetFromJsonAsync<JsonElement>($"{root}/library");
+        var movie = Assert.Single(catalog.GetProperty("videos").EnumerateArray());
+        Assert.True(movie.GetProperty("isCompleted").GetBoolean());
+        Assert.True(catalog.GetProperty("progressSync").GetBoolean());
+
+        await History.ResetAsync(_file.Id);
+        using var afterReset = await UpdateAsync(completeState.GetProperty("revision").GetInt64(), 73_000);
+        Assert.Equal(HttpStatusCode.Conflict, afterReset.StatusCode);
+        Assert.Null(await Progress.GetAsync(_file.Id));
+        using var invalidCode = await client.PutAsJsonAsync($"{session.Address}/v1/INVALID/progress/{_file.Id}",
+            new { revision = 0, positionMs = 1, durationMs = 2, isCompleted = false });
+        Assert.Equal(HttpStatusCode.Unauthorized, invalidCode.StatusCode);
+
+        Task<HttpResponseMessage> UpdateAsync(long revision, long positionMs, bool complete = false) =>
+            client.PutAsJsonAsync(endpoint, new { revision, positionMs, durationMs = 100_000, isCompleted = complete });
+    }
+
     [Theory]
     [InlineData(89_999, true, true, false)]
     [InlineData(90_000, true, true, true)]
@@ -195,6 +254,7 @@ public sealed class WatchHistoryTests : IDisposable
         public PlaybackSnapshot Current { get; private set; } = new();
         public event EventHandler<PlaybackChangedEventArgs>? Changed;
         public long? OpenPosition { get; private set; }
+        public long? SeekPosition { get; private set; }
         public void Emit(PlaybackState state, string path, long position, long session = 1) =>
             EmitSnapshot(new(state, path, position, 100_000, true, Revision: Current.Revision + 1) { SessionId = session });
         public void EmitSnapshot(PlaybackSnapshot snapshot) { Current = snapshot; Changed?.Invoke(this, new(snapshot)); }
@@ -209,7 +269,7 @@ public sealed class WatchHistoryTests : IDisposable
         public Task PlayAsync() => Task.CompletedTask;
         public Task ReloadAsync() => Task.CompletedTask;
         public Task StopAsync() => Task.CompletedTask;
-        public void Seek(long positionMs) { }
+        public void Seek(long positionMs) => SeekPosition = positionMs;
         public void SetVolume(int volume) { }
         public void SetMute(bool muted) { }
         public Task SetAudioTrackAsync(int trackId) => Task.CompletedTask;

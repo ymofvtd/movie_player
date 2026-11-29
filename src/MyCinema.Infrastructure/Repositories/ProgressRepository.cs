@@ -16,6 +16,21 @@ public sealed class ProgressRepository(SqliteDatabase database) : IProgressRepos
             return reader.Read() ? Read(reader) : null;
         }, cancellationToken);
 
+    public Task<IReadOnlyDictionary<long, PlaybackProgress>> GetAllAsync(CancellationToken cancellationToken = default) =>
+        database.RunAsync<IReadOnlyDictionary<long, PlaybackProgress>>(connection =>
+        {
+            using var command = Sql.Command(connection, null, "SELECT * FROM PlaybackProgress;");
+            using var reader = command.ExecuteReader();
+            var progress = new Dictionary<long, PlaybackProgress>();
+            while (reader.Read())
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var entry = Read(reader);
+                progress.Add(entry.MediaFileId, entry);
+            }
+            return progress;
+        }, cancellationToken);
+
     public Task<PlaybackProgress> SaveAsync(PlaybackProgress progress, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(progress);

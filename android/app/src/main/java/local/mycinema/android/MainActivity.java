@@ -40,7 +40,6 @@ import java.util.concurrent.Future;
 public final class MainActivity extends Activity {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
-    private final ExecutorService catalogWorker = Executors.newSingleThreadExecutor();
     private final ExecutorService posterWorkers = Executors.newFixedThreadPool(3);
     private final LruCache<Long, Bitmap> posters = new LruCache<>(8 * 1024 * 1024) {
         @Override protected int sizeOf(Long key, Bitmap bitmap) { return bitmap.getAllocationByteCount(); }
@@ -49,6 +48,7 @@ public final class MainActivity extends Activity {
     private final Set<Long> unavailablePosters = new HashSet<>();
     private SharedPreferences preferences;
     private CinemaConnection connection;
+    private boolean progressSync;
     private Future<?> libraryRequest;
     private int requestNumber;
     private int posterGeneration;
@@ -68,6 +68,11 @@ public final class MainActivity extends Activity {
         super.onCreate(state);
         preferences = getSharedPreferences("connection", MODE_PRIVATE);
         showConnection(preferences.getString("address", ""), preferences.getString("code", ""));
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (connection != null && progressSync) loadLibrary(connection, false, false);
     }
 
     private void setPage(View page) {
@@ -163,10 +168,10 @@ public final class MainActivity extends Activity {
             return;
         }
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(codeField.getWindowToken(), 0);
-        loadLibrary(target, true);
+        loadLibrary(target, true, false);
     }
 
-    private void loadLibrary(CinemaConnection target, boolean connecting) {
+    private void loadLibrary(CinemaConnection target, boolean connecting, boolean refreshArtwork) {
         cancelLibraryRequest();
         int request = requestNumber;
         Button trigger = connecting ? connectButton : refreshButton;
@@ -174,20 +179,21 @@ public final class MainActivity extends Activity {
         trigger.setEnabled(false);
         status.setTextColor(MUTED);
         status.setText(connecting ? "Connecting…" : "Refreshing library…");
-        libraryRequest = catalogWorker.submit(() -> {
+        libraryRequest = CinemaConnection.REQUESTS.submit(() -> {
             try {
-                List<LibraryVideo> videos = target.loadLibrary();
+                CinemaConnection.LibraryResponse response = target.loadLibrary();
                 runOnUiThread(() -> {
                     if (request != requestNumber || isDestroyed()) return;
-                    library = videos;
+                    library = response.videos();
+                    progressSync = response.progressSync();
                     trigger.setEnabled(true);
                     if (connecting) {
                         connection = target;
                         preferences.edit().putString("address", target.address()).putString("code", target.code()).apply();
                         showLibrary();
                     } else {
-                        clearPosters();
-                        filterLibrary();
+                        if (refreshArtwork) clearPosters();
+                        filterLibrary(true);
                     }
                 });
             } catch (Exception error) {
@@ -239,7 +245,7 @@ public final class MainActivity extends Activity {
         refreshButton = button(this, "↻", false);
         refreshButton.setTextSize(22);
         refreshButton.setContentDescription("Refresh library");
-        refreshButton.setOnClickListener(view -> loadLibrary(connection, false));
+        refreshButton.setOnClickListener(view -> loadLibrary(connection, false, true));
         LinearLayout.LayoutParams refreshParams = new LinearLayout.LayoutParams(dp(52), dp(52));
         refreshParams.setMarginStart(dp(8));
         searchRow.addView(refreshButton, refreshParams);
@@ -279,7 +285,7 @@ public final class MainActivity extends Activity {
         libraryList.setOnItemClickListener((parent, view, position, id) -> {
             LibraryVideo video = adapter.getItem(position);
             getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
-            startActivity(PlayerActivity.intent(this, connection, video));
+            startActivity(PlayerActivity.intent(this, connection, video, progressSync));
         });
         root.addView(libraryList, new LinearLayout.LayoutParams(MATCH, 0, 1));
         searchField.addTextChangedListener(new TextWatcher() {
@@ -293,13 +299,21 @@ public final class MainActivity extends Activity {
     }
 
     private void filterLibrary() {
+        filterLibrary(false);
+    }
+
+    private void filterLibrary(boolean preserveScroll) {
+        int index = libraryList.getFirstVisiblePosition();
+        View first = libraryList.getChildAt(0);
+        int offset = first == null ? 0 : first.getTop() - libraryList.getPaddingTop();
         String query = searchField.getText().toString().trim().toLowerCase(Locale.ROOT);
         String type = filter.equals("Movies") ? "Movie" : filter.equals("Episodes") ? "Episode" : "";
         adapter.videos = library.stream().filter(video -> (type.isEmpty() || type.equals(video.type()))
                 && video.searchText().contains(query)).collect(java.util.stream.Collectors.toList());
         adapter.notifyDataSetChanged();
-        libraryList.setSelection(0);
         int count = adapter.getCount();
+        if (preserveScroll && index < count) libraryList.setSelectionFromTop(index, offset);
+        else libraryList.setSelection(0);
         libraryStatus.setTextColor(MUTED);
         libraryStatus.setText(library.isEmpty() ? "Your PC library is empty. Scan your movie folders in MyCinema on Windows."
                 : count == 0 ? "No matches. Try another search." : count + (count == 1 ? " video" : " videos"));
@@ -337,7 +351,6 @@ public final class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         cancelLibraryRequest();
-        catalogWorker.shutdownNow();
         posterWorkers.shutdownNow();
         super.onDestroy();
     }
@@ -369,6 +382,10 @@ public final class MainActivity extends Activity {
             row.title.setText(video.title());
             row.details.setText(video.details());
             row.details.setVisibility(video.details().isEmpty() ? View.GONE : View.VISIBLE);
+            String history = video.isCompleted() ? "Watched"
+                    : video.resumePositionMs() > 0 ? "Resume at " + PlayerActivity.formatTime(video.resumePositionMs()) : "";
+            row.history.setText(history);
+            row.history.setVisibility(history.isEmpty() ? View.GONE : View.VISIBLE);
             row.posterId = video.posterId();
             Bitmap image = posters.get(video.posterId());
             row.art.setImageBitmap(image);
@@ -381,6 +398,7 @@ public final class MainActivity extends Activity {
         final ImageView art;
         final TextView title;
         final TextView details;
+        final TextView history;
         long posterId;
 
         VideoRow() {
@@ -415,6 +433,8 @@ public final class MainActivity extends Activity {
             details.setMaxLines(2);
             details.setEllipsize(TextUtils.TruncateAt.END);
             add(labels, details, 4);
+            history = text(MainActivity.this, "", 13, ACCENT, false);
+            add(labels, history, 4);
             card.addView(labels, new LayoutParams(0, WRAP, 1));
             TextView play = text(MainActivity.this, "▶", 16, ACCENT, false);
             play.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);

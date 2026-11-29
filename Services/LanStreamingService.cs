@@ -4,15 +4,21 @@ using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Windows.Media.Imaging;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Hosting.Server;
 using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
+using MyCinema.Core.Interfaces;
 using MyCinema.Core.Models;
+using MyCinema.Core.Playback;
+using MyCinema.Infrastructure.Services;
 
 namespace Person_Movie_Player.Services;
 
@@ -53,7 +59,7 @@ public sealed record LanNetwork(string Name, IPAddress Address, IPAddress Mask)
 
 public sealed record LanSession(string Address, string Code);
 
-public sealed class LanStreamingService(LibraryStore library) : IDisposable
+public sealed class LanStreamingService(LibraryStore library, IProgressRepository progress, WatchHistoryService history) : IDisposable
 {
     public const int DefaultPort = 8765;
     private readonly SemaphoreSlim _lifecycle = new(1, 1);
@@ -91,12 +97,25 @@ public sealed class LanStreamingService(LibraryStore library) : IDisposable
                 }
                 return next(context);
             });
-            app.MapGet("/v1/{key}/library", (string key) =>
-                IsAuthorized(key, code) ? Results.Ok(new { version = 1, videos = BuildLibrary(library.Catalog) }) : Results.Unauthorized());
+            app.MapGet("/v1/{key}/library", async (string key, CancellationToken cancellationToken) =>
+            {
+                if (!IsAuthorized(key, code)) return Results.Unauthorized();
+                var catalog = library.Catalog;
+                var saved = await progress.GetAllAsync(cancellationToken);
+                return Results.Ok(new { version = 1, progressSync = true, videos = BuildLibrary(catalog, saved) });
+            });
             app.MapMethods("/v1/{key}/video/{id:long}", [HttpMethods.Get, HttpMethods.Head], (string key, long id) =>
                 IsAuthorized(key, code) ? OpenVideo(library.Catalog.FindAvailableFile(id)) : Results.Unauthorized());
             app.MapGet("/v1/{key}/poster/{id:long}", (string key, long id) =>
                 IsAuthorized(key, code) ? OpenPoster(library.Catalog, id) : Results.Unauthorized());
+            app.MapGet("/v1/{key}/progress/{id:long}", async (string key, long id) =>
+            {
+                if (!IsAuthorized(key, code)) return Results.Unauthorized();
+                if (library.Catalog.FindAvailableFile(id) is not { } file) return Results.NotFound();
+                return Results.Ok(Describe(await history.ReadSharedProgressAsync(file)));
+            });
+            app.MapPut("/v1/{key}/progress/{id:long}", (string key, long id, HttpContext context) =>
+                IsAuthorized(key, code) ? UpdateProgressAsync(id, context) : Task.FromResult(Results.Unauthorized()));
 
             try
             {
@@ -139,18 +158,50 @@ public sealed class LanStreamingService(LibraryStore library) : IDisposable
     private static bool IsAuthorized(string requested, string code) => requested.Length == code.Length &&
         CryptographicOperations.FixedTimeEquals(Encoding.UTF8.GetBytes(requested), Encoding.ASCII.GetBytes(code));
 
-    private static LanVideo[] BuildLibrary(LibraryCatalog catalog) => catalog.Items.Values
+    private async Task<IResult> UpdateProgressAsync(long id, HttpContext context)
+    {
+        if (library.Catalog.FindAvailableFile(id) is null) return Results.NotFound();
+        if (!context.Request.HasJsonContentType()) return Results.StatusCode(StatusCodes.Status415UnsupportedMediaType);
+        if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+            limit.MaxRequestBodySize = 1024;
+        LanProgressUpdate? update;
+        try { update = await context.Request.ReadFromJsonAsync<LanProgressUpdate>(context.RequestAborted); }
+        catch (JsonException) { return Results.BadRequest(); }
+        if (update is null || update.Revision < 0 || update.PositionMs < 0 ||
+            update.DurationMs <= 0 || update.PositionMs > update.DurationMs) return Results.BadRequest();
+
+        var (accepted, state) = await history.SaveSharedProgressAsync(id, update.Revision, update.PositionMs,
+            update.DurationMs, update.IsCompleted);
+        return accepted ? Results.Ok(Describe(state)) : Results.Conflict(Describe(state));
+    }
+
+    private static LanProgress Describe(SharedWatchProgress state) => new(state.Revision, state.Progress is not null,
+        state.Progress?.PositionMs ?? 0, state.Progress?.DurationMs ?? 0, state.Progress?.IsCompleted == true,
+        ResumePosition(state.Progress));
+
+    private static long ResumePosition(PlaybackProgress? progress) => ResumePolicy.CanResume(progress) ? progress!.PositionMs : 0;
+
+    private static LanVideo[] BuildLibrary(LibraryCatalog catalog, IReadOnlyDictionary<long, PlaybackProgress> progress) => catalog.Items.Values
         .OrderBy(item => catalog.Context(item), StringComparer.OrdinalIgnoreCase)
         .ThenBy(item => item.SeasonNumber).ThenBy(item => item.EpisodeNumber)
         .ThenBy(item => item.SortTitle, StringComparer.OrdinalIgnoreCase)
-        .SelectMany(item => catalog.DirectFiles(item.Id).Where(file => file.IsAvailable).Select(file => new LanVideo(
-            file.Id, item.Title, item.ItemType.ToString(), catalog.Context(item), item.ReleaseYear,
-            item.SeasonNumber, item.EpisodeNumber, item.EpisodeEndNumber, file.Edition,
-            GetPosterPath(catalog, item) is not null ? item.Id : null)))
+        .SelectMany(item => catalog.DirectFiles(item.Id).Where(file => file.IsAvailable).Select(file =>
+        {
+            var saved = progress.GetValueOrDefault(file.Id);
+            return new LanVideo(file.Id, item.Title, item.ItemType.ToString(), catalog.Context(item), item.ReleaseYear,
+                item.SeasonNumber, item.EpisodeNumber, item.EpisodeEndNumber, file.Edition,
+                GetPosterPath(catalog, item) is not null ? item.Id : null, ResumePosition(saved), saved?.IsCompleted == true);
+        }))
         .ToArray();
 
     private sealed record LanVideo(long Id, string Title, string Type, string Context, int? Year, int? Season,
-        int? Episode, int? EpisodeEnd, string? Edition, long? PosterId);
+        int? Episode, int? EpisodeEnd, string? Edition, long? PosterId, long ResumePositionMs, bool IsCompleted);
+
+    private sealed record LanProgress(long Revision, bool HasProgress, long PositionMs, long DurationMs, bool IsCompleted,
+        long ResumePositionMs);
+
+    private sealed record LanProgressUpdate([property: JsonRequired] long Revision, [property: JsonRequired] long PositionMs,
+        [property: JsonRequired] long DurationMs, [property: JsonRequired] bool IsCompleted);
 
     private static string? GetPosterPath(LibraryCatalog catalog, LibraryItem item)
     {

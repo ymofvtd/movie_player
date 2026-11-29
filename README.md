@@ -9,7 +9,9 @@ A native, offline-first Windows application for a personal movie and TV library,
 3. In Windows MyCinema, open **Settings → Stream to Android**. Select the PC's home network and choose **Start streaming**. If Windows Firewall prompts you, allow MyCinema on private networks.
 4. In Android MyCinema, enter the **PC address** and **Access code** shown on Windows. Tap **Connect**, then choose a movie or episode. Tap the video to show or hide playback controls.
 
-MyCinema streams files directly over the home network. Keep the Windows app open and the PC awake. A new code is created each time you start streaming. **Stop streaming** ends access from phones. The connection uses local HTTP, so use a network you trust. The Android app stores playback positions on the phone. Playback quality depends on the Wi-Fi connection and the phone's ability to decode the original video.
+MyCinema streams files directly over the home network. Keep the Windows app open and the PC awake. A new code is created each time you start streaming. **Stop streaming** ends access from phones. The connection uses local HTTP, so use a network you trust. Playback quality depends on the Wi-Fi connection and the phone's ability to decode the original video.
+
+Windows and Android share the resume position and watched status for each video file. Android saves to the PC during playback, when you pause or return to the library, and when the video ends. The Android library shows **Resume at** or **Watched** and refreshes when you return. Resume uses the same 5% threshold as Windows. A saved position from an older Android version is used when the PC has no progress for that video.
 
 To build the personal-install APK, use JDK 17 or 21 and Android SDK Platform 36. Set `ANDROID_HOME` to your SDK directory or configure `android/local.properties`, then run `.\android\gradlew.bat -p android :app:assembleDebug`. The APK is built at `android/app/build/outputs/apk/debug/app-debug.apk`.
 

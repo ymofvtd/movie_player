@@ -591,8 +591,28 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
 
     private async Task PlayPauseAsync()
     {
-        if (IsPlaying) Playback.Pause();
-        else await Playback.PlayAsync();
+        if (IsPlaying)
+        {
+            Playback.Pause();
+            return;
+        }
+        var snapshot = Playback.Current;
+        if (_history is not null && _library?.Catalog.FindFile(snapshot.FilePath) is { } file &&
+            await _history.GetPhoneProgressAsync(file.Id) is { } shared && (await _history.LoadSettingsAsync()).ResumePlayback)
+        {
+            if (Playback.Current.SessionId != snapshot.SessionId || Playback.Current.State != snapshot.State) return;
+            var position = ResumePolicy.CanResume(shared) ? shared.PositionMs : 0;
+            if (snapshot.State == PlaybackState.Paused && snapshot.CanSeek)
+            {
+                if (snapshot.PositionMs != position) Playback.Seek(position);
+            }
+            else if (position > 0)
+            {
+                await Playback.OpenAsync(file.FilePath, position);
+                return;
+            }
+        }
+        await Playback.PlayAsync();
     }
 
     private void SeekBy(long offset) => Playback.Seek(PlaybackMath.OffsetPosition(_snapshot.PositionMs, offset, _snapshot.DurationMs));
