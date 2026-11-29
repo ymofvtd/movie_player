@@ -15,6 +15,67 @@ namespace MyCinema.Tests;
 public sealed class LanStreamingTests
 {
     [Fact]
+    public async Task SharesBrowsingGroupsWatchOrderAndFreshResumeMetadata()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "MyCinema.LanTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var services = new ServiceCollection().AddMyCinema()
+                .AddSingleton<IApplicationPaths>(new ApplicationPaths(directory)).BuildServiceProvider();
+            var repository = services.GetRequiredService<ILibraryRepository>();
+            var franchise = await repository.SaveItemAsync(new LibraryItem { Title = "Collection", ItemType = LibraryItemType.Franchise });
+            var show = await repository.SaveItemAsync(new LibraryItem { Title = "Show", ItemType = LibraryItemType.Show, ParentId = franchise.Id });
+            var season = await repository.SaveItemAsync(new LibraryItem
+            {
+                Title = "Season 1", ItemType = LibraryItemType.Season, ParentId = show.Id, SeasonNumber = 1
+            });
+            var episode = await repository.SaveItemAsync(new LibraryItem
+            {
+                Title = "Episode", ItemType = LibraryItemType.Episode, ParentId = season.Id, SeasonNumber = 1, EpisodeNumber = 1
+            });
+            var created = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+            var movie = await repository.SaveItemAsync(new LibraryItem
+            {
+                Title = "A movie", ItemType = LibraryItemType.Movie, ParentId = franchise.Id, CreatedUtc = created
+            });
+            await services.GetRequiredService<ILibraryOrganizationService>().SetMoviePlacementAsync(movie.Id, episode.Id);
+            var episodeFile = await repository.SaveFileAsync(new MediaFile { LibraryItemId = episode.Id, FilePath = Path.Combine(directory, "episode.mkv") });
+            var movieFile = await repository.SaveFileAsync(new MediaFile { LibraryItemId = movie.Id, FilePath = Path.Combine(directory, "movie.mp4") });
+            await services.GetRequiredService<LibraryStore>().RefreshAsync();
+
+            // Save after refreshing the catalog so the library endpoint must use the latest history.
+            var progress = services.GetRequiredService<IProgressRepository>();
+            var lastPlayed = created.AddDays(2);
+            await progress.SaveAsync(new PlaybackProgress
+            {
+                MediaFileId = episodeFile.Id, PositionMs = 5_000, DurationMs = 100_000, LastPlayedUtc = lastPlayed
+            });
+            await progress.SaveAsync(new PlaybackProgress { MediaFileId = movieFile.Id, PositionMs = 4_999, DurationMs = 100_000 });
+
+            var server = services.GetRequiredService<LanStreamingService>();
+            var network = new LanNetwork("Loopback", IPAddress.Loopback, IPAddress.Parse("255.0.0.0"));
+            var session = await server.StartAsync(network, port: 0);
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false });
+            using var catalog = JsonDocument.Parse(await http.GetStringAsync($"{session.Address}/v1/{session.Code}/library"));
+            var entries = catalog.RootElement.GetProperty("videos").EnumerateArray().ToDictionary(entry => entry.GetProperty("id").GetInt64());
+            var episodeEntry = entries[episodeFile.Id];
+            var movieEntry = entries[movieFile.Id];
+            Assert.Equal(1, catalog.RootElement.GetProperty("version").GetInt32());
+            Assert.Equal(show.Id, episodeEntry.GetProperty("show").GetProperty("id").GetInt64());
+            Assert.Equal("Show", episodeEntry.GetProperty("show").GetProperty("title").GetString());
+            Assert.Equal(franchise.Id, episodeEntry.GetProperty("franchise").GetProperty("id").GetInt64());
+            Assert.Equal(franchise.Id, movieEntry.GetProperty("franchise").GetProperty("id").GetInt64());
+            Assert.Equal(1, episodeEntry.GetProperty("franchiseOrder").GetInt32());
+            Assert.Equal(2, movieEntry.GetProperty("franchiseOrder").GetInt32());
+            Assert.Equal(5_000, episodeEntry.GetProperty("resumePositionMs").GetInt64());
+            Assert.Equal(lastPlayed.ToUnixTimeMilliseconds(), episodeEntry.GetProperty("lastPlayedAtMs").GetInt64());
+            Assert.Equal(0, movieEntry.GetProperty("resumePositionMs").GetInt64());
+            Assert.Equal(created.ToUnixTimeMilliseconds(), movieEntry.GetProperty("createdAtMs").GetInt64());
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+    }
+
+    [Fact]
     public async Task SharesOnlyAvailableLibraryFilesWithTheCurrentCodeAndSupportsSeeking()
     {
         var directory = Path.Combine(Path.GetTempPath(), "MyCinema.LanTests", Guid.NewGuid().ToString("N"));

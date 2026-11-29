@@ -2,10 +2,12 @@ package local.mycinema.android;
 
 import static local.mycinema.android.CinemaUi.*;
 
+import android.annotation.SuppressLint;
 import android.app.Activity;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.graphics.Bitmap;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.Editable;
 import android.text.InputType;
@@ -26,20 +28,31 @@ import android.widget.LinearLayout;
 import android.widget.ListView;
 import android.widget.ScrollView;
 import android.widget.TextView;
+import android.window.OnBackInvokedCallback;
+import android.window.OnBackInvokedDispatcher;
 
 import java.io.IOException;
+import java.util.ArrayDeque;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 
+import local.mycinema.android.LibraryBrowser.Category;
+import local.mycinema.android.LibraryBrowser.Heading;
+import local.mycinema.android.LibraryBrowser.Link;
+import local.mycinema.android.LibraryBrowser.Page;
+import local.mycinema.android.LibraryBrowser.Row;
+import local.mycinema.android.LibraryBrowser.Video;
+
 public final class MainActivity extends Activity {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private record BrowseState(Page page, String search, int index, int offset) { }
+
     private final ExecutorService posterWorkers = Executors.newFixedThreadPool(3);
     private final LruCache<Long, Bitmap> posters = new LruCache<>(8 * 1024 * 1024) {
         @Override protected int sizeOf(Long key, Bitmap bitmap) { return bitmap.getAllocationByteCount(); }
@@ -58,11 +71,22 @@ public final class MainActivity extends Activity {
     private EditText searchField;
     private Button connectButton;
     private Button refreshButton;
+    private Button backButton;
+    private Button changePcButton;
     private TextView connectionStatus;
     private TextView libraryStatus;
+    private TextView libraryTitle;
+    private TextView libraryAddress;
     private ListView libraryList;
-    private VideoAdapter adapter;
-    private String filter = "All";
+    private BrowseAdapter adapter;
+    private final ArrayDeque<BrowseState> backStack = new ArrayDeque<>();
+    private final TextWatcher searchWatcher = new TextWatcher() {
+        @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
+        @Override public void onTextChanged(CharSequence text, int start, int before, int count) { updateRows(0, 0); }
+        @Override public void afterTextChanged(Editable text) { }
+    };
+    private Page browsePage;
+    private OnBackInvokedCallback backCallback;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -177,6 +201,7 @@ public final class MainActivity extends Activity {
         Button trigger = connecting ? connectButton : refreshButton;
         TextView status = connecting ? connectionStatus : libraryStatus;
         trigger.setEnabled(false);
+        status.setVisibility(View.VISIBLE);
         status.setTextColor(MUTED);
         status.setText(connecting ? "Connecting…" : "Refreshing library…");
         libraryRequest = CinemaConnection.REQUESTS.submit(() -> {
@@ -193,7 +218,7 @@ public final class MainActivity extends Activity {
                         showLibrary();
                     } else {
                         if (refreshArtwork) clearPosters();
-                        filterLibrary(true);
+                        updateRows(libraryList.getFirstVisiblePosition(), scrollOffset());
                     }
                 });
             } catch (Exception error) {
@@ -215,7 +240,8 @@ public final class MainActivity extends Activity {
     }
 
     private void showLibrary() {
-        filter = "All";
+        backStack.clear();
+        browsePage = new Page(Category.HOME);
         LinearLayout root = column();
         root.setFocusableInTouchMode(true);
         LinearLayout top = column();
@@ -224,13 +250,22 @@ public final class MainActivity extends Activity {
 
         LinearLayout header = new LinearLayout(this);
         header.setGravity(Gravity.CENTER_VERTICAL);
-        TextView title = text(this, "MyCinema", 28, TEXT, true);
-        header.addView(title, new LinearLayout.LayoutParams(0, WRAP, 1));
-        Button pcButton = button(this, "Change PC", false);
-        pcButton.setOnClickListener(view -> showConnection(connection.address(), connection.code()));
-        header.addView(pcButton);
+        backButton = button(this, "‹", false);
+        backButton.setTextSize(26);
+        backButton.setContentDescription("Back");
+        backButton.setOnClickListener(view -> goBack());
+        LinearLayout.LayoutParams backParams = new LinearLayout.LayoutParams(dp(48), dp(48));
+        backParams.setMarginEnd(dp(12));
+        header.addView(backButton, backParams);
+        libraryTitle = text(this, "", 28, TEXT, true);
+        if (Build.VERSION.SDK_INT >= 28) libraryTitle.setAccessibilityHeading(true);
+        header.addView(libraryTitle, new LinearLayout.LayoutParams(0, WRAP, 1));
+        changePcButton = button(this, "Change PC", false);
+        changePcButton.setOnClickListener(view -> showConnection(connection.address(), connection.code()));
+        header.addView(changePcButton);
         top.addView(header);
-        add(top, text(this, "Connected to " + connection.address().substring(7), 13, ACCENT, false), 5);
+        libraryAddress = text(this, "Connected to " + connection.address().substring(7), 13, ACCENT, false);
+        add(top, libraryAddress, 5);
 
         LinearLayout searchRow = new LinearLayout(this);
         searchField = edit("Search your library");
@@ -251,26 +286,6 @@ public final class MainActivity extends Activity {
         searchRow.addView(refreshButton, refreshParams);
         add(top, searchRow, 18);
 
-        LinearLayout filters = new LinearLayout(this);
-        for (String label : new String[] {"All", "Movies", "Episodes"}) {
-            Button choice = button(this, label, label.equals(filter));
-            choice.setSelected(label.equals(filter));
-            choice.setOnClickListener(view -> {
-                filter = label;
-                for (int i = 0; i < filters.getChildCount(); i++) {
-                    Button other = (Button) filters.getChildAt(i);
-                    boolean selected = other == choice;
-                    other.setSelected(selected);
-                    other.setTextColor(selected ? BACKGROUND : TEXT);
-                    actionBackground(other, selected ? ACCENT : SURFACE, 12);
-                }
-                filterLibrary();
-            });
-            LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(WRAP, WRAP);
-            params.setMarginEnd(dp(8));
-            filters.addView(choice, params);
-        }
-        add(top, filters, 10);
         libraryStatus = text(this, "", 14, MUTED, false);
         libraryStatus.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         add(top, libraryStatus, 10);
@@ -280,43 +295,101 @@ public final class MainActivity extends Activity {
         libraryList.setPadding(dp(18), dp(6), dp(18), dp(12));
         libraryList.setClipToPadding(false);
         libraryList.setSelector(android.R.color.transparent);
-        adapter = new VideoAdapter();
+        adapter = new BrowseAdapter();
         libraryList.setAdapter(adapter);
         libraryList.setOnItemClickListener((parent, view, position, id) -> {
-            LibraryVideo video = adapter.getItem(position);
-            getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
-            startActivity(PlayerActivity.intent(this, connection, video, progressSync));
+            Row row = adapter.getItem(position);
+            if (row instanceof Link link) {
+                String search = searchField.getText().toString();
+                backStack.push(new BrowseState(browsePage, search, libraryList.getFirstVisiblePosition(), scrollOffset()));
+                showBrowsePage(new BrowseState(link.page(), link.page().group() == null ? "" : search, 0, 0));
+            } else if (row instanceof Video playable) {
+                getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
+                startActivity(PlayerActivity.intent(this, connection, playable.video(), progressSync));
+            }
         });
         root.addView(libraryList, new LinearLayout.LayoutParams(MATCH, 0, 1));
-        searchField.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence text, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence text, int start, int before, int count) { filterLibrary(); }
-            @Override public void afterTextChanged(Editable text) { }
-        });
+        searchField.addTextChangedListener(searchWatcher);
         setPage(root);
         root.requestFocus();
-        filterLibrary();
+        updateBrowseHeader();
+        updateRows(0, 0);
     }
 
-    private void filterLibrary() {
-        filterLibrary(false);
+    // Android 13 and newer use the callback registered in showBrowsePage.
+    @SuppressLint("GestureBackNavigation")
+    @Override public void onBackPressed() {
+        if (Build.VERSION.SDK_INT < 33 && !backStack.isEmpty()) goBack();
+        else super.onBackPressed();
     }
 
-    private void filterLibrary(boolean preserveScroll) {
-        int index = libraryList.getFirstVisiblePosition();
+    private void goBack() {
+        if (!backStack.isEmpty()) showBrowsePage(backStack.pop());
+    }
+
+    private void showBrowsePage(BrowseState state) {
+        browsePage = state.page();
+        updateBrowseHeader();
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
+        searchField.clearFocus();
+        searchField.removeTextChangedListener(searchWatcher);
+        searchField.setText(state.search());
+        searchField.addTextChangedListener(searchWatcher);
+        updateRows(state.index(), state.offset());
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (backStack.isEmpty() && backCallback != null) {
+                getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCallback);
+                backCallback = null;
+            } else if (!backStack.isEmpty() && backCallback == null) {
+                backCallback = this::goBack;
+                getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
+                        OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCallback);
+            }
+        }
+    }
+
+    private void updateBrowseHeader() {
+        boolean home = browsePage.category() == Category.HOME;
+        libraryTitle.setText(browsePage.title());
+        backButton.setVisibility(home ? View.GONE : View.VISIBLE);
+        changePcButton.setVisibility(home ? View.VISIBLE : View.GONE);
+        libraryAddress.setVisibility(home ? View.VISIBLE : View.GONE);
+        searchField.setHint(home ? "Search your library" : "Search this category");
+    }
+
+    private int scrollOffset() {
         View first = libraryList.getChildAt(0);
-        int offset = first == null ? 0 : first.getTop() - libraryList.getPaddingTop();
-        String query = searchField.getText().toString().trim().toLowerCase(Locale.ROOT);
-        String type = filter.equals("Movies") ? "Movie" : filter.equals("Episodes") ? "Episode" : "";
-        adapter.videos = library.stream().filter(video -> (type.isEmpty() || type.equals(video.type()))
-                && video.searchText().contains(query)).collect(java.util.stream.Collectors.toList());
+        return first == null ? 0 : first.getTop() - libraryList.getPaddingTop();
+    }
+
+    private void restoreScroll(int index, int offset) {
+        if (adapter.getCount() == 0) return;
+        if (index >= adapter.getCount()) {
+            index = 0;
+            offset = 0;
+        }
+        // Home mixes non-interactive headings and links. Restore its position after layout
+        // so it does not depend on which row ListView can select during a page change.
+        if (browsePage.category() == Category.HOME && searchField.getText().toString().trim().isEmpty()) {
+            libraryList.smoothScrollToPositionFromTop(index, offset, 0);
+        } else {
+            libraryList.setSelectionFromTop(index, offset);
+        }
+    }
+
+    private void updateRows(int index, int offset) {
+        String search = searchField.getText().toString();
+        adapter.rows = LibraryBrowser.rows(library, browsePage, search);
         adapter.notifyDataSetChanged();
+        restoreScroll(index, offset);
         int count = adapter.getCount();
-        if (preserveScroll && index < count) libraryList.setSelectionFromTop(index, offset);
-        else libraryList.setSelection(0);
+        String message = library.isEmpty() ? "Your PC library is empty. Scan your movie folders in MyCinema on Windows."
+                : count > 0 ? "" : !search.trim().isEmpty() ? "No matches. Try another search."
+                : browsePage.category() == Category.CONTINUE ? "No in-progress videos." : "No videos in this category.";
         libraryStatus.setTextColor(MUTED);
-        libraryStatus.setText(library.isEmpty() ? "Your PC library is empty. Scan your movie folders in MyCinema on Windows."
-                : count == 0 ? "No matches. Try another search." : count + (count == 1 ? " video" : " videos"));
+        libraryStatus.setText(message);
+        libraryStatus.setVisibility(message.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private void clearPosters() {
@@ -341,8 +414,9 @@ public final class MainActivity extends Activity {
                 else {
                     posters.put(id, loaded);
                     for (int index = 0; index < libraryList.getChildCount(); index++) {
-                        VideoRow row = (VideoRow) libraryList.getChildAt(index);
-                        if (row.posterId == id) row.art.setImageBitmap(loaded);
+                        if (libraryList.getChildAt(index) instanceof VideoRow row && row.posterId == id) {
+                            row.art.setImageBitmap(loaded);
+                        }
                     }
                 }
             });
@@ -369,21 +443,41 @@ public final class MainActivity extends Activity {
         parent.addView(child, params);
     }
 
-    private final class VideoAdapter extends BaseAdapter {
-        List<LibraryVideo> videos = Collections.emptyList();
-        @Override public int getCount() { return videos.size(); }
-        @Override public LibraryVideo getItem(int position) { return videos.get(position); }
-        @Override public long getItemId(int position) { return getItem(position).id(); }
-        @Override public boolean hasStableIds() { return true; }
+    private final class BrowseAdapter extends BaseAdapter {
+        List<Row> rows = Collections.emptyList();
+        @Override public int getCount() { return rows.size(); }
+        @Override public Row getItem(int position) { return rows.get(position); }
+        @Override public long getItemId(int position) { return position; }
+        @Override public boolean areAllItemsEnabled() { return false; }
+        @Override public boolean isEnabled(int position) { return !(getItem(position) instanceof Heading); }
+        @Override public int getViewTypeCount() { return 3; }
+        @Override public int getItemViewType(int position) {
+            Row row = getItem(position);
+            if (row instanceof Heading) return 0;
+            return row instanceof Link ? 1 : 2;
+        }
 
         @Override public View getView(int position, View recycled, ViewGroup parent) {
+            Row item = getItem(position);
+            if (item instanceof Heading heading) {
+                TextView label = recycled instanceof TextView ? (TextView) recycled : text(MainActivity.this, "", 22, TEXT, true);
+                label.setText(heading.title());
+                label.setPadding(0, dp(position == 0 ? 12 : 20), 0, dp(5));
+                if (Build.VERSION.SDK_INT >= 28) label.setAccessibilityHeading(true);
+                return label;
+            }
+            if (item instanceof Link link) {
+                LinkRow row = recycled instanceof LinkRow ? (LinkRow) recycled : new LinkRow();
+                row.label.setText(link.title());
+                return row;
+            }
             VideoRow row = recycled instanceof VideoRow ? (VideoRow) recycled : new VideoRow();
-            LibraryVideo video = getItem(position);
+            LibraryVideo video = ((Video) item).video();
             row.title.setText(video.title());
             row.details.setText(video.details());
             row.details.setVisibility(video.details().isEmpty() ? View.GONE : View.VISIBLE);
             String history = video.isCompleted() ? "Watched"
-                    : video.resumePositionMs() > 0 ? "Resume at " + PlayerActivity.formatTime(video.resumePositionMs()) : "";
+                    : video.canResume() ? "Resume at " + PlayerActivity.formatTime(video.resumePositionMs()) : "";
             row.history.setText(history);
             row.history.setVisibility(history.isEmpty() ? View.GONE : View.VISIBLE);
             row.posterId = video.posterId();
@@ -391,6 +485,27 @@ public final class MainActivity extends Activity {
             row.art.setImageBitmap(image);
             if (image == null) loadPoster(video.posterId());
             return row;
+        }
+    }
+
+    private final class LinkRow extends LinearLayout {
+        final TextView label;
+
+        LinkRow() {
+            super(MainActivity.this);
+            setPadding(0, dp(4), 0, dp(4));
+            LinearLayout card = new LinearLayout(MainActivity.this);
+            card.setGravity(Gravity.CENTER_VERTICAL);
+            card.setPadding(dp(14), dp(8), dp(14), dp(8));
+            card.setMinimumHeight(dp(48));
+            card.setDuplicateParentStateEnabled(true);
+            actionBackground(card, SURFACE, 12);
+            addView(card, new LayoutParams(MATCH, WRAP));
+            label = text(MainActivity.this, "", 16, TEXT, true);
+            card.addView(label, new LayoutParams(0, WRAP, 1));
+            TextView arrow = text(MainActivity.this, "›", 22, ACCENT, false);
+            arrow.setImportantForAccessibility(IMPORTANT_FOR_ACCESSIBILITY_NO);
+            card.addView(arrow);
         }
     }
 

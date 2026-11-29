@@ -8,7 +8,16 @@ import java.util.List;
 import java.util.Locale;
 
 record LibraryVideo(long id, String title, String type, String details, String searchText, long posterId,
-                    long resumePositionMs, boolean isCompleted) {
+                    long resumePositionMs, boolean isCompleted, long lastPlayedAtMs, long createdAtMs,
+                    Group show, Group franchise, int franchiseOrder, int season, int episode) {
+    record Group(long id, String title) {
+        static Group fromJson(JSONObject group) throws JSONException {
+            return group == null ? null : new Group(group.getLong("id"), group.getString("title"));
+        }
+    }
+
+    boolean canResume() { return !isCompleted && resumePositionMs > 0; }
+
     static LibraryVideo fromJson(JSONObject video) throws JSONException {
         String title = video.getString("title");
         String type = video.getString("type");
@@ -27,8 +36,17 @@ record LibraryVideo(long id, String title, String type, String details, String s
         if (year > 0) details.add(Integer.toString(year));
         if (!video.isNull("edition")) details.add(video.getString("edition"));
         String line = String.join(" · ", details);
+        Group show = Group.fromJson(video.optJSONObject("show"));
+        if (show == null && type.equals("Episode")) {
+            // Older PCs provide the parent names as context, ending in the season name.
+            int seasonStart = context.lastIndexOf(" · ");
+            String showName = seasonStart < 0 ? context : context.substring(0, seasonStart);
+            show = new Group(0, showName.trim().isEmpty() ? "Other episodes" : showName);
+        }
         return new LibraryVideo(video.getLong("id"), title, type, line,
                 (title + " " + line).toLowerCase(Locale.ROOT), video.optLong("posterId"),
-                video.optLong("resumePositionMs"), video.optBoolean("isCompleted"));
+                video.optLong("resumePositionMs"), video.optBoolean("isCompleted"),
+                video.optLong("lastPlayedAtMs", Long.MIN_VALUE), video.optLong("createdAtMs", Long.MIN_VALUE),
+                show, Group.fromJson(video.optJSONObject("franchise")), video.optInt("franchiseOrder"), season, episode);
     }
 }

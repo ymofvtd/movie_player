@@ -181,21 +181,45 @@ public sealed class LanStreamingService(LibraryStore library, IProgressRepositor
 
     private static long ResumePosition(PlaybackProgress? progress) => ResumePolicy.CanResume(progress) ? progress!.PositionMs : 0;
 
-    private static LanVideo[] BuildLibrary(LibraryCatalog catalog, IReadOnlyDictionary<long, PlaybackProgress> progress) => catalog.Items.Values
-        .OrderBy(item => catalog.Context(item), StringComparer.OrdinalIgnoreCase)
-        .ThenBy(item => item.SeasonNumber).ThenBy(item => item.EpisodeNumber)
-        .ThenBy(item => item.SortTitle, StringComparer.OrdinalIgnoreCase)
-        .SelectMany(item => catalog.DirectFiles(item.Id).Where(file => file.IsAvailable).Select(file =>
+    private static LanVideo[] BuildLibrary(LibraryCatalog catalog, IReadOnlyDictionary<long, PlaybackProgress> progress)
+    {
+        var franchiseOrder = catalog.Items.Values.Where(item => item.ItemType == LibraryItemType.Franchise)
+            .SelectMany(item => catalog.WatchOrder(item.Id).Select((member, index) => (member.Id, Index: index + 1)))
+            .ToDictionary(entry => entry.Id, entry => entry.Index);
+        var videos = new List<LanVideo>();
+        var items = catalog.Items.Values.Select(item => (Item: item, Context: catalog.Context(item)))
+            .OrderBy(entry => entry.Context, StringComparer.OrdinalIgnoreCase)
+            .ThenBy(entry => entry.Item.SeasonNumber).ThenBy(entry => entry.Item.EpisodeNumber)
+            .ThenBy(entry => entry.Item.SortTitle, StringComparer.OrdinalIgnoreCase);
+        foreach (var (item, context) in items)
         {
-            var saved = progress.GetValueOrDefault(file.Id);
-            return new LanVideo(file.Id, item.Title, item.ItemType.ToString(), catalog.Context(item), item.ReleaseYear,
-                item.SeasonNumber, item.EpisodeNumber, item.EpisodeEndNumber, file.Edition,
-                GetPosterPath(catalog, item) is not null ? item.Id : null, ResumePosition(saved), saved?.IsCompleted == true);
-        }))
-        .ToArray();
+            var files = catalog.DirectFiles(item.Id).Where(file => file.IsAvailable).ToArray();
+            if (files.Length == 0) continue;
+            var show = item.ItemType == LibraryItemType.Episode && item.ParentId is { } seasonId &&
+                catalog.Items.GetValueOrDefault(seasonId)?.ParentId is { } showId
+                ? GroupFor(showId) : null;
+            var franchise = GroupFor(catalog.FranchiseOf(item.Id));
+            var posterId = GetPosterPath(catalog, item) is not null ? item.Id : (long?)null;
+            foreach (var file in files)
+            {
+                var saved = progress.GetValueOrDefault(file.Id);
+                videos.Add(new LanVideo(file.Id, item.Title, item.ItemType.ToString(), context, item.ReleaseYear,
+                    item.SeasonNumber, item.EpisodeNumber, item.EpisodeEndNumber, file.Edition, posterId,
+                    ResumePosition(saved), saved?.IsCompleted == true, saved?.LastPlayedUtc.ToUnixTimeMilliseconds(),
+                    item.CreatedUtc.ToUnixTimeMilliseconds(), show, franchise, franchiseOrder.GetValueOrDefault(item.Id)));
+            }
+        }
+        return videos.ToArray();
+
+        LanGroup? GroupFor(long? id) => id is { } value && catalog.Items.TryGetValue(value, out var item)
+            ? new LanGroup(item.Id, item.Title) : null;
+    }
 
     private sealed record LanVideo(long Id, string Title, string Type, string Context, int? Year, int? Season,
-        int? Episode, int? EpisodeEnd, string? Edition, long? PosterId, long ResumePositionMs, bool IsCompleted);
+        int? Episode, int? EpisodeEnd, string? Edition, long? PosterId, long ResumePositionMs, bool IsCompleted,
+        long? LastPlayedAtMs, long CreatedAtMs, LanGroup? Show, LanGroup? Franchise, int FranchiseOrder);
+
+    private sealed record LanGroup(long Id, string Title);
 
     private sealed record LanProgress(long Revision, bool HasProgress, long PositionMs, long DurationMs, bool IsCompleted,
         long ResumePositionMs);
