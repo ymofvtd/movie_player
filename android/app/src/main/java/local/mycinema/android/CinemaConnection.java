@@ -12,20 +12,35 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.DatagramPacket;
+import java.net.DatagramSocket;
+import java.net.InetAddress;
 import java.net.Proxy;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
+import java.security.GeneralSecurityException;
+import java.security.MessageDigest;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import javax.crypto.Mac;
+import javax.crypto.spec.SecretKeySpec;
 
 record CinemaConnection(String address, String code) {
     // Finishing a playback save before the next library or resume read keeps handoffs ordered.
     static final ExecutorService REQUESTS = Executors.newSingleThreadExecutor();
 
-    record LibraryResponse(List<LibraryVideo> videos, boolean progressSync) { }
+    record LibraryResponse(List<LibraryVideo> videos, boolean progressSync, String libraryId, boolean deviceSync) { }
+    record Online(String libraryId, boolean deviceSync) { }
+    record Event(String epoch, long sequence, long libraryRevision, String owner) {
+        static Event read(JSONObject json) throws JSONException {
+            return new Event(json.getString("epoch"), json.getLong("sequence"), json.getLong("libraryRevision"),
+                    json.isNull("owner") ? null : json.getString("owner"));
+        }
+    }
     record Progress(long revision, boolean hasProgress, long positionMs, long durationMs,
                     boolean isCompleted, long resumePositionMs) {
         static Progress read(JSONObject response) throws JSONException {
@@ -52,11 +67,51 @@ record CinemaConnection(String address, String code) {
                 || uri.getRawFragment() != null || !(uri.getRawPath().isEmpty() || uri.getRawPath().equals("/"))) {
             throw new IllegalArgumentException("Enter the local PC address shown in MyCinema on Windows.");
         }
+        return new CinemaConnection("http://" + host + ":" + port, pairingCode(code));
+    }
+
+    static String pairingCode(String code) {
         String normalized = code.replace(" ", "").trim().toUpperCase(Locale.ROOT);
         if (!normalized.matches("[0-9A-HJKMNP-TV-Z]{16}")) {
-            throw new IllegalArgumentException("Enter the 16-character access code shown on your PC.");
+            throw new IllegalArgumentException("Enter the 16-character pairing code shown on your PC.");
         }
-        return new CinemaConnection("http://" + host + ":" + port, normalized);
+        return normalized;
+    }
+
+    static CinemaConnection discover(String code) throws IOException {
+        String nonce = UUID.randomUUID().toString().replace("-", "");
+        byte[] query = ("MyCinema find " + nonce).getBytes(StandardCharsets.US_ASCII);
+        try (DatagramSocket socket = new DatagramSocket()) {
+            socket.setBroadcast(true);
+            socket.send(new DatagramPacket(query, query.length, InetAddress.getByName("255.255.255.255"), 8765));
+            long deadline = android.os.SystemClock.elapsedRealtime() + 1400;
+            while (android.os.SystemClock.elapsedRealtime() < deadline) {
+                socket.setSoTimeout((int) Math.max(1, deadline - android.os.SystemClock.elapsedRealtime()));
+                DatagramPacket response = new DatagramPacket(new byte[180], 180);
+                try { socket.receive(response); } catch (java.net.SocketTimeoutException end) { break; }
+                String[] parts = new String(response.getData(), 0, response.getLength(), StandardCharsets.US_ASCII).split("\\|", -1);
+                if (parts.length != 4 || !parts[0].equals(nonce) || !parts[1].equals(response.getAddress().getHostAddress())
+                        || !isPrivateAddress(parts[1]) || !parts[2].equals("8765")) continue;
+                String proof = nonce + "|" + parts[1] + "|" + parts[2];
+                if (verifyProof(code, proof, parts[3])) return fromInput(parts[1] + ":" + parts[2], code);
+            }
+        }
+        throw new ConnectionError("Could not find your PC. Check the pairing code or enter the PC address.");
+    }
+
+    private static boolean verifyProof(String code, String message, String signature) {
+        try {
+            Mac mac = Mac.getInstance("HmacSHA256");
+            mac.init(new SecretKeySpec(code.getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
+            StringBuilder hex = new StringBuilder(64);
+            for (byte value : mac.doFinal(message.getBytes(StandardCharsets.US_ASCII))) {
+                hex.append(Character.forDigit((value >>> 4) & 15, 16)).append(Character.forDigit(value & 15, 16));
+            }
+            return MessageDigest.isEqual(hex.toString().getBytes(StandardCharsets.US_ASCII),
+                    signature.toLowerCase(Locale.ROOT).getBytes(StandardCharsets.US_ASCII));
+        } catch (GeneralSecurityException unavailable) {
+            return false;
+        }
     }
 
     private static boolean isPrivateAddress(String host) {
@@ -81,6 +136,12 @@ record CinemaConnection(String address, String code) {
         return request;
     }
 
+    HttpURLConnection openVideoDownload(long id) throws IOException {
+        HttpURLConnection request = open("video/" + id);
+        request.setRequestProperty("Accept-Encoding", "identity");
+        return request;
+    }
+
     LibraryResponse loadLibrary() throws IOException, JSONException {
         HttpURLConnection request = open("library");
         try {
@@ -93,10 +154,61 @@ record CinemaConnection(String address, String code) {
             JSONArray videos = response.getJSONArray("videos");
             List<LibraryVideo> library = new ArrayList<>(videos.length());
             for (int i = 0; i < videos.length(); i++) library.add(LibraryVideo.fromJson(videos.getJSONObject(i)));
-            return new LibraryResponse(library, response.optBoolean("progressSync"));
+            return new LibraryResponse(library, response.optBoolean("progressSync"),
+                    response.optString("libraryId"), response.optBoolean("deviceSync"));
         } finally {
             request.disconnect();
         }
+    }
+
+    Online online() throws IOException, JSONException {
+        HttpURLConnection request = open("online");
+        request.setConnectTimeout(1500);
+        request.setReadTimeout(2000);
+        JSONObject reply = readResponse(request);
+        return new Online(reply.getString("libraryId"), reply.getBoolean("deviceSync"));
+    }
+
+    Event readEvent(String id, Event after) throws IOException, JSONException {
+        String query = after == null ? "" : "?epoch=" + after.epoch() + "&after=" + after.sequence();
+        HttpURLConnection request = open("events/" + id + query);
+        request.setConnectTimeout(1500);
+        request.setReadTimeout(15_000);
+        return Event.read(readResponse(request));
+    }
+
+    Event changeActivity(String id, String action) throws IOException, JSONException {
+        HttpURLConnection request = open("activity/" + id + "/" + action);
+        request.setConnectTimeout(1500);
+        request.setReadTimeout(3500);
+        request.setRequestMethod("PUT");
+        return Event.read(readResponse(request));
+    }
+
+    void saveCheckpoint(long id, long position, long duration, boolean completed, long playedAt)
+            throws IOException, JSONException {
+        byte[] data = new JSONObject().put("positionMs", position).put("durationMs", duration)
+                .put("isCompleted", completed).put("playedAtMs", playedAt).toString().getBytes(StandardCharsets.UTF_8);
+        HttpURLConnection request = open("checkpoint/" + id);
+        try {
+            request.setConnectTimeout(1500);
+            request.setReadTimeout(2500);
+            request.setRequestMethod("PUT");
+            request.setDoOutput(true);
+            request.setRequestProperty("Content-Type", "application/json");
+            request.setFixedLengthStreamingMode(data.length);
+            try (OutputStream output = request.getOutputStream()) { output.write(data); }
+            int status = request.getResponseCode();
+            if (status != 200) throw new HttpError(status);
+        } finally { request.disconnect(); }
+    }
+
+    private JSONObject readResponse(HttpURLConnection request) throws IOException, JSONException {
+        try {
+            int status = request.getResponseCode();
+            if (status != 200) throw new HttpError(status);
+            return readJson(request.getInputStream(), 4096);
+        } finally { request.disconnect(); }
     }
 
     Progress loadProgress(long id) throws IOException, JSONException {
@@ -166,5 +278,10 @@ record CinemaConnection(String address, String code) {
 
     static final class ConnectionError extends IOException {
         ConnectionError(String message) { super(message); }
+    }
+
+    static final class HttpError extends IOException {
+        final int status;
+        HttpError(int status) { super("PC responded with " + status); this.status = status; }
     }
 }

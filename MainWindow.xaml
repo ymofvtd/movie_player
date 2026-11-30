@@ -87,6 +87,9 @@
                     <TextBlock Text="{Binding CurrentPage.Title}" FontSize="28" FontWeight="SemiBold" />
                     <TextBlock Text="{Binding CurrentPage.Description}" Margin="0,7,0,0"
                                Foreground="{DynamicResource SecondaryTextBrush}" TextWrapping="Wrap" />
+                    <TextBlock Text="Playing on one of your devices" Margin="0,7,0,0" FontWeight="SemiBold"
+                               Visibility="{Binding Player.IsPlayingOnAnotherDevice, Converter={StaticResource BooleanToVisibility}}"
+                               AutomationProperties.LiveSetting="Polite" />
                 </StackPanel>
             </DockPanel>
             <ContentControl x:Name="LibraryContent" Grid.Row="1" Content="{Binding LibraryPage}" HorizontalContentAlignment="Stretch"

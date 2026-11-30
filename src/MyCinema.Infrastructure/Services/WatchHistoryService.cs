@@ -19,6 +19,7 @@ public sealed class WatchHistoryService : IDisposable
     private readonly object _gate = new();
     // Accessed only on the write queue. Revisions also advance on resets that delete a row.
     private readonly Dictionary<long, (long Revision, bool FromPhone)> _progressRevisions = new();
+    private readonly Dictionary<long, DateTimeOffset> _manualEdits = new();
     private Task _pending = Task.CompletedTask;
     private PlaybackSnapshot? _latest;
     private PlaybackSnapshot? _advancingFrom;
@@ -171,10 +172,27 @@ public sealed class WatchHistoryService : IDisposable
             });
     }
 
-    private async Task<PlaybackProgress> SavePositionAsync(long fileId, long position, long duration, bool completed,
-        PlaybackProgress? existing, bool fromPhone = false)
+    public Task<SharedWatchProgress> SavePhoneCheckpointAsync(long fileId, long position, long duration, bool completed,
+        DateTimeOffset playedAt)
     {
-        var now = _clock.GetUtcNow();
+        lock (_gate)
+            return EnqueueResult(async () =>
+            {
+                var now = _clock.GetUtcNow();
+                if (playedAt > now) playedAt = now;
+                var existing = await _progress.GetAsync(fileId).ConfigureAwait(false);
+                if ((existing is null || existing.UpdatedUtc < playedAt) &&
+                    _manualEdits.GetValueOrDefault(fileId) < playedAt)
+                    existing = await SavePositionAsync(fileId, position, duration, completed, existing,
+                        fromPhone: true, playedAt: playedAt).ConfigureAwait(false);
+                return new SharedWatchProgress(_progressRevisions.GetValueOrDefault(fileId).Revision, existing);
+            });
+    }
+
+    private async Task<PlaybackProgress> SavePositionAsync(long fileId, long position, long duration, bool completed,
+        PlaybackProgress? existing, bool fromPhone = false, DateTimeOffset? playedAt = null)
+    {
+        var now = playedAt ?? _clock.GetUtcNow();
         var saved = await _progress.SaveAsync(new PlaybackProgress
         {
             MediaFileId = fileId, PositionMs = PlaybackMath.ClampPosition(position, duration), DurationMs = duration,
@@ -281,6 +299,7 @@ public sealed class WatchHistoryService : IDisposable
                             UpdatedUtc = existing is not null && existing.UpdatedUtc > now ? existing.UpdatedUtc : now
                         }).ConfigureAwait(false);
                     }
+                    _manualEdits[fileId] = _clock.GetUtcNow();
                     NotifySaved(fileId);
                 });
             }

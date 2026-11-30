@@ -2,6 +2,7 @@ using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Net.Http.Json;
 using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using MyCinema.Core.Interfaces;
@@ -14,6 +15,53 @@ namespace MyCinema.Tests;
 
 public sealed class LanStreamingTests
 {
+    [Fact]
+    public async Task PhoneCheckpointUpdatesResumeAndDesktopTakeoverNotifiesThePhone()
+    {
+        var directory = Path.Combine(Path.GetTempPath(), "MyCinema.LanTests", Guid.NewGuid().ToString("N"));
+        try
+        {
+            using var services = new ServiceCollection().AddMyCinema()
+                .AddSingleton<IApplicationPaths>(new ApplicationPaths(directory)).BuildServiceProvider();
+            var repository = services.GetRequiredService<ILibraryRepository>();
+            var item = await repository.SaveItemAsync(new LibraryItem { Title = "Feature", ItemType = LibraryItemType.Movie });
+            var file = await repository.SaveFileAsync(new MediaFile
+            {
+                LibraryItemId = item.Id, FilePath = Path.Combine(directory, "feature.mkv"), DurationMs = 7_200_000
+            });
+            await services.GetRequiredService<LibraryStore>().RefreshAsync();
+            var host = services.GetRequiredService<LanStreamingService>();
+            var session = await host.StartAsync(new LanNetwork("Loopback", IPAddress.Loopback, IPAddress.Parse("255.0.0.0")), 0);
+            using var http = new HttpClient(new HttpClientHandler { UseProxy = false });
+            var api = $"{session.Address}/v1/{session.Code}";
+            var phone = Guid.NewGuid();
+            using var play = await http.PutAsync($"{api}/activity/{phone}/play", null);
+            play.EnsureSuccessStatusCode();
+            var playing = (await play.Content.ReadFromJsonAsync<DeviceSyncState>())!;
+            Assert.Equal(phone.ToString(), playing.Owner);
+
+            var desktop = services.GetRequiredService<DevicePlayback>();
+            var watch = http.GetFromJsonAsync<DeviceSyncState>($"{api}/events/{phone}?epoch={playing.Epoch}&after={playing.Sequence}");
+            var desktopClaim = desktop.BeginDesktopAsync();
+            var takenOver = await watch.WaitAsync(TimeSpan.FromSeconds(3));
+            Assert.Equal("pc", takenOver!.Owner);
+            var playedAt = DateTimeOffset.UtcNow.AddSeconds(-1).ToUnixTimeMilliseconds();
+            using var checkpoint = await http.PutAsJsonAsync($"{api}/checkpoint/{file.Id}",
+                new { positionMs = 60_000, durationMs = file.DurationMs, isCompleted = false, playedAtMs = playedAt });
+            checkpoint.EnsureSuccessStatusCode();
+            using var stopped = await http.PutAsync($"{api}/activity/{phone}/stop", null);
+            stopped.EnsureSuccessStatusCode();
+            Assert.True(desktop.OwnsDesktop(await desktopClaim));
+
+            using var outdated = await http.PutAsJsonAsync($"{api}/checkpoint/{file.Id}",
+                new { positionMs = 12_000, durationMs = file.DurationMs, isCompleted = false, playedAtMs = playedAt - 1_000 });
+            outdated.EnsureSuccessStatusCode();
+            using var progress = JsonDocument.Parse(await http.GetStringAsync($"{api}/progress/{file.Id}"));
+            Assert.Equal(60_000, progress.RootElement.GetProperty("resumePositionMs").GetInt64());
+        }
+        finally { if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true); }
+    }
+
     [Fact]
     public async Task SharesBrowsingGroupsWatchOrderAndFreshResumeMetadata()
     {

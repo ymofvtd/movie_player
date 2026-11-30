@@ -8,7 +8,7 @@ import java.util.List;
 import java.util.Locale;
 
 record LibraryVideo(long id, String title, String type, String details, String searchText, long posterId,
-                    long resumePositionMs, boolean isCompleted, long lastPlayedAtMs, long createdAtMs,
+                    long resumePositionMs, boolean isCompleted, long lastPlayedAtMs, long updatedAtMs, long durationMs, long createdAtMs,
                     Group show, Group franchise, int franchiseOrder, int season, int episode) {
     record Group(long id, String title) {
         static Group fromJson(JSONObject group) throws JSONException {
@@ -46,7 +46,8 @@ record LibraryVideo(long id, String title, String type, String details, String s
         return new LibraryVideo(video.getLong("id"), title, type, line,
                 (title + " " + line).toLowerCase(Locale.ROOT), video.optLong("posterId"),
                 video.optLong("resumePositionMs"), video.optBoolean("isCompleted"),
-                video.optLong("lastPlayedAtMs", Long.MIN_VALUE), video.optLong("createdAtMs", Long.MIN_VALUE),
+                video.optLong("lastPlayedAtMs", Long.MIN_VALUE), video.optLong("updatedAtMs", Long.MIN_VALUE),
+                video.optLong("durationMs"), video.optLong("createdAtMs", Long.MIN_VALUE),
                 show, Group.fromJson(video.optJSONObject("franchise")), video.optInt("franchiseOrder"), season, episode);
     }
 }

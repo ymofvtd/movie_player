@@ -22,6 +22,7 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
     private bool _isFullscreen;
     private bool _disposed;
     private readonly WatchHistoryService? _history;
+    private readonly DevicePlayback? _devices;
     private string? _episodeNavigationMessage;
     private readonly TimeProvider _timeProvider;
     private long _lastInteraction;
@@ -41,7 +42,7 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         INavigationService navigation, IUiDispatcher dispatcher, WatchHistoryService? history = null,
         EpisodeSidebarViewModel? sidebar = null, TimeProvider? timeProvider = null,
         IPlaybackSegmentService? segmentService = null, LibraryStore? library = null,
-        PlaybackPreferencesState? playbackPreferences = null) : base("Player", "Settle in. Press play.")
+        PlaybackPreferencesState? playbackPreferences = null, DevicePlayback? devices = null) : base("Player", "Settle in. Press play.")
     {
         Playback = playback;
         _dialogs = dialogs;
@@ -50,6 +51,8 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         _playbackPreferences = playbackPreferences;
         if (_playbackPreferences is not null) _playbackPreferences.Changed += OnPlaybackPreferencesChanged;
         _history = history;
+        _devices = devices;
+        if (_devices is not null) _devices.ActivityChanged += OnDeviceActivityChanged;
         _segmentService = segmentService;
         _library = library;
         _timeProvider = timeProvider ?? TimeProvider.System;
@@ -228,6 +231,7 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
     public IRelayCommand ExitFullscreenCommand { get; }
     public IRelayCommand ToggleControlsLockCommand { get; }
     public bool HasMedia => _snapshot.HasMedia;
+    public bool IsPlayingOnAnotherDevice => _devices?.IsPhonePlaying == true;
     public bool IsPlaying => _snapshot.State == PlaybackState.Playing;
     public bool IsOpening => _snapshot.State == PlaybackState.Opening;
     public bool CanSeek => !IsChangingMedia && !IsOpening && _snapshot.CanSeek && _snapshot.DurationMs > 0;
@@ -403,7 +407,12 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         await OpenPathAsync(filePath);
     }
 
-    private async Task OpenPathAsync(string filePath, bool startOver = false)
+    private Task OpenPathAsync(string filePath, bool startOver = false) =>
+        _devices is not null && File.Exists(filePath)
+            ? WithDesktopPlaybackAsync(claim => OpenLocalAsync(filePath, startOver, claim))
+            : OpenLocalAsync(filePath, startOver, null);
+
+    private async Task OpenLocalAsync(string filePath, bool startOver, long? claim)
     {
         EpisodeNavigationMessage = null;
         long startPosition = 0;
@@ -425,7 +434,9 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         _navigation.NavigateTo(NavigationDestination.Player);
         await Playback.InitializeAsync();
         await _dispatcher.YieldAsync();
+        if (!OwnsPlayback(claim)) return;
         await Playback.OpenAsync(filePath, startPosition);
+        if (!OwnsPlayback(claim) && IsPlayingOnAnotherDevice) await Playback.StopAsync();
         await _segmentLoadTask;
         if (_navigation.CurrentDestination != NavigationDestination.Player) Playback.Pause();
     }
@@ -586,7 +597,8 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         NotifyInteraction();
         CommitSeek();
         await FlushProgressAsync();
-        await Playback.ReloadAsync();
+        if (Playback.Current.State == PlaybackState.Paused) await Playback.ReloadAsync();
+        else await WithDesktopPlaybackAsync(claim => RunPlaybackAsync(claim, Playback.ReloadAsync));
     }
 
     private async Task PlayPauseAsync()
@@ -596,11 +608,16 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
             Playback.Pause();
             return;
         }
+        await WithDesktopPlaybackAsync(PlayLocalAsync);
+    }
+
+    private async Task PlayLocalAsync(long? claim)
+    {
         var snapshot = Playback.Current;
         if (_history is not null && _library?.Catalog.FindFile(snapshot.FilePath) is { } file &&
             await _history.GetPhoneProgressAsync(file.Id) is { } shared && (await _history.LoadSettingsAsync()).ResumePlayback)
         {
-            if (Playback.Current.SessionId != snapshot.SessionId || Playback.Current.State != snapshot.State) return;
+            if (!OwnsPlayback(claim) || Playback.Current.SessionId != snapshot.SessionId || Playback.Current.State != snapshot.State) return;
             var position = ResumePolicy.CanResume(shared) ? shared.PositionMs : 0;
             if (snapshot.State == PlaybackState.Paused && snapshot.CanSeek)
             {
@@ -608,12 +625,36 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
             }
             else if (position > 0)
             {
-                await Playback.OpenAsync(file.FilePath, position);
+                await RunPlaybackAsync(claim, () => Playback.OpenAsync(file.FilePath, position));
                 return;
             }
         }
-        await Playback.PlayAsync();
+        await RunPlaybackAsync(claim, Playback.PlayAsync);
     }
+
+    private bool OwnsPlayback(long? claim) => claim is null || _devices?.OwnsDesktop(claim.Value) == true;
+
+    private async Task RunPlaybackAsync(long? claim, Func<Task> action)
+    {
+        if (!OwnsPlayback(claim)) return;
+        await action();
+        if (!OwnsPlayback(claim) && IsPlayingOnAnotherDevice) await Playback.StopAsync();
+    }
+
+    private async Task WithDesktopPlaybackAsync(Func<long?, Task> action)
+    {
+        if (_devices is null) { await action(null); return; }
+        var claim = await _devices.BeginDesktopAsync();
+        try { await action(claim); }
+        finally { _devices.FinishDesktop(claim); }
+    }
+
+    private void OnDeviceActivityChanged(object? sender, EventArgs e) => _dispatcher.Post(() =>
+    {
+        if (_disposed) return;
+        if (IsPlayingOnAnotherDevice) IsFullscreen = false;
+        OnPropertyChanged(nameof(IsPlayingOnAnotherDevice));
+    });
 
     private void SeekBy(long offset) => Playback.Seek(PlaybackMath.OffsetPosition(_snapshot.PositionMs, offset, _snapshot.DurationMs));
 
@@ -719,6 +760,7 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         if (_library is not null) _library.Changed -= OnLibraryChanged;
         if (Sidebar is not null) Sidebar.PropertyChanged -= OnSidebarChanged;
         if (_history is not null) _history.Saved -= OnHistorySaved;
+        if (_devices is not null) _devices.ActivityChanged -= OnDeviceActivityChanged;
         Playback.Changed -= OnPlaybackChanged;
     }
 }

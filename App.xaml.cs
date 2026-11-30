@@ -47,6 +47,7 @@ public partial class App : Application
             MainWindow = _services.GetRequiredService<MainWindow>();
             MainWindow.Show();
             if (_activationRequested) ActivateMainWindow();
+            await _services.GetRequiredService<MobileStreamingViewModel>().InitializeAsync();
             if (_services.GetRequiredService<IPlaybackSegmentService>() is PlaybackSegmentService timings)
             {
                 var catalog = _services.GetRequiredService<LibraryStore>().Catalog;

@@ -90,7 +90,6 @@ public sealed partial class SettingsViewModel : PageViewModel
 
     public async Task InitializeAsync(CancellationToken cancellationToken = default)
     {
-        MobileStreaming?.FindNetworks();
         if (_settings is not null)
         {
             var settings = await _settings.LoadAsync(cancellationToken);

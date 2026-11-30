@@ -20,6 +20,10 @@ final class PlaybackHistory {
     private final boolean sync;
     private final SharedPreferences legacy;
     private final String legacyKey;
+    private final OfflineDownloads downloads;
+    private final OfflineDownloads.Entry download;
+    private final DeviceSync devices;
+    private final String library;
     private final Handler main = new Handler(Looper.getMainLooper());
     // Fields below are used only on CinemaConnection.REQUESTS.
     private CinemaConnection.Progress current;
@@ -27,13 +31,30 @@ final class PlaybackHistory {
     private boolean conflict;
     private boolean reportedFailure;
 
-    PlaybackHistory(Context context, CinemaConnection connection, long id, String title, boolean sync) {
+    PlaybackHistory(Context context, CinemaConnection connection, long id, String title, boolean sync, String library) {
         this.context = context.getApplicationContext();
         this.connection = connection;
         this.videoId = id;
         this.sync = sync;
         this.legacy = context.getSharedPreferences("playback", Context.MODE_PRIVATE);
         this.legacyKey = connection.address() + "/" + id + "/" + title;
+        this.downloads = null;
+        this.download = null;
+        this.devices = DeviceSync.get(context);
+        this.library = library;
+    }
+
+    PlaybackHistory(Context context, OfflineDownloads downloads, OfflineDownloads.Entry download) {
+        this.context = context.getApplicationContext();
+        this.connection = null;
+        this.videoId = download.videoId();
+        this.sync = false;
+        this.legacy = null;
+        this.legacyKey = null;
+        this.downloads = downloads;
+        this.download = download;
+        this.devices = DeviceSync.get(context);
+        this.library = download.libraryId();
     }
 
     void load(LongConsumer loaded, Runnable failed) {
@@ -45,14 +66,20 @@ final class PlaybackHistory {
     }
 
     private void load(boolean continuing, LongConsumer loaded, Runnable failed) {
+        if (download != null) {
+            loadDownload(continuing, loaded);
+            return;
+        }
         if (!sync) {
             loaded.accept(continuing ? -1 : legacy.getLong(legacyKey, 0));
             return;
         }
         CinemaConnection.REQUESTS.submit(() -> {
             try {
-                CinemaConnection.Progress latest = connection.loadProgress(videoId);
-                if (continuing && !conflict && current != null && latest.revision() == current.revision()) {
+                CinemaConnection pc = activeConnection();
+                if (!library.isEmpty()) devices.flush(pc, library);
+                CinemaConnection.Progress latest = pc.loadProgress(videoId);
+                if (continuing && !conflict && latest.equals(current)) {
                     main.post(() -> loaded.accept(-1));
                     return;
                 }
@@ -71,7 +98,42 @@ final class PlaybackHistory {
         });
     }
 
+    private void loadDownload(boolean continuing, LongConsumer loaded) {
+        long local = continuing ? -1 : Math.max(0, downloads.savedProgress(download));
+        DeviceSync.Peer peer = devices.peer();
+        if (library.isEmpty() || peer == null || !library.equals(peer.libraryId())) {
+            loaded.accept(local);
+            return;
+        }
+        CinemaConnection.REQUESTS.submit(() -> {
+            long result = local;
+            try {
+                devices.flush(peer.pc(), library);
+                CinemaConnection.Progress latest = peer.pc().loadProgress(videoId);
+                if (!continuing || current == null || !current.equals(latest)) {
+                    if (latest.hasProgress() || latest.revision() > 0) result = latest.resumePositionMs();
+                }
+                current = latest;
+            } catch (IOException | JSONException ignored) { }
+            long position = result;
+            main.post(() -> loaded.accept(position));
+        });
+    }
+
+    private CinemaConnection activeConnection() {
+        DeviceSync.Peer peer = devices.peer();
+        return peer != null && peer.libraryId().equals(library) ? peer.pc() : connection;
+    }
+
     void save(long position, long duration, boolean completed) {
+        if (download != null) {
+            downloads.saveProgress(download, position, duration, completed);
+            return;
+        }
+        if (!library.isEmpty()) {
+            devices.queue(library, videoId, new DeviceSync.Checkpoint(position, duration, completed, System.currentTimeMillis()));
+            return;
+        }
         if (!sync) {
             if (!completed && position >= 3000 && position < duration - 3000)
                 legacy.edit().putLong(legacyKey, position).apply();

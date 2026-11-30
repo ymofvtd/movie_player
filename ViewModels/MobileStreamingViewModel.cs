@@ -1,93 +1,89 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using Microsoft.Extensions.Logging;
+using MyCinema.Core.Interfaces;
 using Person_Movie_Player.Services;
 
 namespace Person_Movie_Player.ViewModels;
 
-public sealed partial class MobileStreamingViewModel(LanStreamingService streaming,
+public sealed partial class MobileStreamingViewModel(LanStreamingService streaming, ISettingsRepository settings,
     ILogger<MobileStreamingViewModel> logger) : ObservableObject
 {
-    [ObservableProperty] private IReadOnlyList<LanNetwork> _networks = [];
-    [ObservableProperty, NotifyCanExecuteChangedFor(nameof(StartCommand))] private LanNetwork? _selectedNetwork;
-    [ObservableProperty, NotifyPropertyChangedFor(nameof(IsStopped))]
-    [NotifyCanExecuteChangedFor(nameof(StartCommand), nameof(StopCommand), nameof(FindNetworksCommand))]
+    private const string DisabledKey = "android-connections-disabled";
+    [ObservableProperty, NotifyCanExecuteChangedFor(nameof(ResetPairingCommand))]
     private bool _isStreaming;
-    [ObservableProperty, NotifyCanExecuteChangedFor(nameof(FindNetworksCommand))] private bool _isStarting;
     [ObservableProperty] private string _address = "";
     [ObservableProperty] private string _code = "";
-    [ObservableProperty] private string _status = "Streaming is off.";
-    public bool IsStopped => !IsStreaming;
+    [ObservableProperty] private string _status = "Starting Android connections…";
+    [ObservableProperty] private string _toggleLabel = "Turn on Android connections";
+    private bool _enabled;
 
-    private bool CanFindNetworks() => !IsStreaming && !IsStarting;
-    private bool CanStart() => SelectedNetwork is not null && !IsStreaming;
-
-    [RelayCommand(CanExecute = nameof(CanFindNetworks))]
-    public void FindNetworks()
+    public async Task InitializeAsync()
     {
-        var previous = SelectedNetwork;
         try
         {
-            Networks = LanNetwork.Find();
-            SelectedNetwork = Networks.FirstOrDefault(network => network == previous) ?? Networks.FirstOrDefault();
-            Status = Networks.Count == 0 ? "Connect the PC to your home network, then choose Find networks." : "Streaming is off.";
+            _enabled = await settings.GetAsync(DisabledKey) != "true";
+            await ApplyAsync();
         }
-        catch (System.Net.NetworkInformation.NetworkInformationException error)
-        {
-            logger.LogWarning(error, "Could not list local networks");
-            Networks = [];
-            SelectedNetwork = null;
-            Status = "Could not find local networks. Try Find networks again.";
-        }
+        catch (Exception error) { Report(error); }
     }
 
-    [RelayCommand(CanExecute = nameof(CanStart))]
-    private async Task StartAsync()
+    [RelayCommand]
+    private async Task ToggleAsync()
     {
-        if (SelectedNetwork is not { } network) return;
-        IsStarting = true;
-        Status = "Starting streaming…";
         try
         {
-            var session = await Task.Run(() => streaming.StartAsync(network));
-            Address = session.Address;
-            Code = session.Code;
-            IsStreaming = true;
-            Status = "Streaming is on. Enter the address and access code in MyCinema on Android.";
+            _enabled = !_enabled;
+            await settings.SetAsync(DisabledKey, _enabled ? "false" : "true");
+            await ApplyAsync();
         }
-        catch (Exception error)
-        {
-            logger.LogError(error, "Could not start mobile streaming on {Address}", network.Address);
-            Status = "Could not start streaming. Check that the selected network is connected and port 8765 is available.";
-        }
-        finally { IsStarting = false; }
+        catch (Exception error) { Report(error); }
     }
 
     [RelayCommand(CanExecute = nameof(IsStreaming))]
-    private async Task StopAsync()
+    private async Task ResetPairingAsync()
     {
         try
         {
+            await streaming.ResetPairingAsync();
+            await ApplyAsync();
+        }
+        catch (Exception error) { Report(error); }
+    }
+
+    private async Task ApplyAsync()
+    {
+        ToggleLabel = _enabled ? "Turn off Android connections" : "Turn on Android connections";
+        if (_enabled)
+        {
+            var session = await Task.Run(streaming.StartAutomaticAsync);
+            Address = session.Address;
+            Code = session.Code;
+            IsStreaming = true;
+            Status = "Ready for Android. Paired phones reconnect automatically when MyCinema opens.";
+        }
+        else
+        {
             await streaming.StopAsync();
-            Status = "Streaming is off.";
-        }
-        catch (Exception error)
-        {
-            logger.LogWarning(error, "Could not stop mobile streaming cleanly");
-            Status = "Streaming stopped with an error. Restart MyCinema before sharing again.";
-        }
-        finally
-        {
-            Address = "";
-            Code = "";
+            Address = Code = "";
             IsStreaming = false;
+            Status = "Android connections are off.";
         }
+    }
+
+    private void Report(Exception error)
+    {
+        logger.LogError(error, "Could not configure Android connections");
+        IsStreaming = false;
+        Status = "Could not start Android connections. Check that port 8765 is available, then try again.";
+        _enabled = false;
+        ToggleLabel = "Retry Android connections";
     }
 
     public async Task ShutDownAsync()
     {
-        if (StartCommand.ExecutionTask is { } starting) await starting;
-        if (StopCommand.ExecutionTask is { } stopping) await stopping;
-        if (IsStreaming) await StopAsync();
+        if (ToggleCommand.ExecutionTask is { } toggle) await toggle;
+        if (ResetPairingCommand.ExecutionTask is { } reset) await reset;
+        await streaming.StopAsync();
     }
 }

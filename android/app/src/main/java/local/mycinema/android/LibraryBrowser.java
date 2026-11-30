@@ -7,8 +7,9 @@ import java.util.Locale;
 
 final class LibraryBrowser {
     enum Category {
-        HOME("MyCinema"), CONTINUE("Continue Watching"), RECENT("Recently Added"),
-        MOVIES("Movies"), SHOWS("TV Shows"), FRANCHISES("Franchises"), UNCATEGORIZED("Uncategorized");
+        HOME("MyCinema"), DOWNLOADS("Downloads"), CONTINUE("Continue Watching"), RECENT("Recently Added"),
+        MOVIES("Movies"), SHOWS("TV Shows"), FRANCHISES("Franchises"), UNCATEGORIZED("Uncategorized"),
+        MORE("More"), PC("PC connection");
 
         final String title;
         Category(String title) { this.title = title; }
@@ -64,13 +65,14 @@ final class LibraryBrowser {
                     rows.add(new Link("All in-progress videos", new Page(Category.CONTINUE)));
                 }
             }
-            rows.add(new Heading("Browse"));
-            for (Category section : new Category[] {Category.RECENT, Category.MOVIES, Category.SHOWS,
-                    Category.FRANCHISES, Category.UNCATEGORIZED}) {
-                if (matches.stream().anyMatch(video -> includes(section, video))) {
-                    rows.add(new Link(section.title, new Page(section)));
-                }
-            }
+            rows.add(new Heading(Category.RECENT.title));
+            matches.sort(BY_ADDED);
+            addVideos(rows, matches.subList(0, Math.min(matches.size(), 3)));
+            if (matches.size() > 3) rows.add(new Link("All recently added videos", new Page(Category.RECENT)));
+        } else if (category == Category.MORE) {
+            for (Category section : new Category[] {Category.CONTINUE, Category.RECENT, Category.FRANCHISES,
+                    Category.UNCATEGORIZED}) rows.add(new Link(section.title, new Page(section)));
+            rows.add(new Link(Category.PC.title, new Page(Category.PC)));
         } else if (page.group() == null && (category == Category.SHOWS || category == Category.FRANCHISES)) {
             matches.stream().map(video -> groupFor(category, video)).distinct()
                     .sorted(Comparator.comparing(LibraryVideo.Group::title, String.CASE_INSENSITIVE_ORDER)
@@ -105,8 +107,19 @@ final class LibraryBrowser {
         return category == Category.SHOWS ? video.show() : video.franchise();
     }
 
-    private static boolean sameGroup(LibraryVideo.Group selected, LibraryVideo.Group candidate) {
+    static boolean sameGroup(LibraryVideo.Group selected, LibraryVideo.Group candidate) {
         return candidate != null && (selected.id() == 0 ? selected.equals(candidate) : selected.id() == candidate.id());
+    }
+
+    static List<LibraryVideo> episodes(List<LibraryVideo> library, LibraryVideo.Group show) {
+        List<LibraryVideo> episodes = new ArrayList<>();
+        if (show != null) {
+            for (LibraryVideo video : library) {
+                if (sameGroup(show, video.show())) episodes.add(video);
+            }
+            episodes.sort(BY_EPISODE);
+        }
+        return episodes;
     }
 
     private static void addVideos(List<Row> rows, List<LibraryVideo> videos) {

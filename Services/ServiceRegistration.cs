@@ -36,6 +36,7 @@ public static class ServiceRegistration
         services.AddSingleton<IPlaybackService>(provider => provider.GetRequiredService<PlaybackService>());
         services.AddSingleton<IPlaybackSegmentService, PlaybackSegmentService>();
         services.AddSingleton<WatchHistoryService>();
+        services.AddSingleton<DevicePlayback>();
         services.AddSingleton<IFileDialogService, FileDialogService>();
         services.AddSingleton<IUiDispatcher>(_ => new WpfUiDispatcher(Dispatcher.CurrentDispatcher));
         services.AddSingleton<PlayerViewModel>();
