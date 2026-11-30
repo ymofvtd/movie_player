@@ -34,7 +34,7 @@ final class LibraryBrowser {
             video.canResume() ? video.lastPlayedAtMs() : Long.MIN_VALUE).reversed().thenComparing(BY_TITLE);
     private static final Comparator<LibraryVideo> BY_ADDED = Comparator.comparingLong(LibraryVideo::createdAtMs)
             .thenComparingLong(LibraryVideo::id).reversed();
-    private static final Comparator<LibraryVideo> BY_EPISODE = Comparator.comparingInt(LibraryVideo::season)
+    private static final Comparator<LibraryVideo> BY_EPISODE = Comparator.comparingInt((LibraryVideo video) -> seasonOrder(video.season()))
             .thenComparingInt(LibraryVideo::episode).thenComparing(BY_TITLE);
 
     private LibraryBrowser() { }
@@ -87,7 +87,18 @@ final class LibraryBrowser {
                 case FRANCHISES -> Comparator.comparingInt(LibraryVideo::franchiseOrder).thenComparing(BY_EPISODE);
                 default -> BY_TITLE;
             });
-            addVideos(rows, matches);
+            if (category == Category.SHOWS) {
+                int season = -1;
+                for (LibraryVideo video : matches) {
+                    if (video.season() != season) {
+                        season = video.season();
+                        rows.add(new Heading(seasonTitle(season)));
+                    }
+                    rows.add(new Video(video));
+                }
+            } else {
+                addVideos(rows, matches);
+            }
         }
         return rows;
     }
@@ -110,6 +121,10 @@ final class LibraryBrowser {
     static boolean sameGroup(LibraryVideo.Group selected, LibraryVideo.Group candidate) {
         return candidate != null && (selected.id() == 0 ? selected.equals(candidate) : selected.id() == candidate.id());
     }
+
+    static int seasonOrder(int season) { return season == 0 ? Integer.MAX_VALUE : season; }
+
+    static String seasonTitle(int season) { return season == 0 ? "Specials" : "Season " + season; }
 
     static List<LibraryVideo> episodes(List<LibraryVideo> library, LibraryVideo.Group show) {
         List<LibraryVideo> episodes = new ArrayList<>();

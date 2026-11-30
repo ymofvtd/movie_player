@@ -22,8 +22,17 @@ import java.util.UUID;
 final class OfflineDownloads {
     enum State { READY, QUEUED, DOWNLOADING, FAILED }
 
+    record Source(long id, String title, String details, long initialProgress, LibraryVideo.Group show, int season, int episode) {
+        static Source from(LibraryVideo video) {
+            return new Source(video.id(), video.title(), video.details(), video.isCompleted() ? -1 : video.resumePositionMs(),
+                    video.show(), video.season(), video.episode());
+        }
+    }
+
     record Entry(String key, String title, String details, long initialProgress, String libraryId, long videoId,
                  String origin, LibraryVideo.Group show, int season, int episode) {
+        Source source() { return new Source(videoId, title, details, initialProgress, show, season, episode); }
+
         Entry withVideoMetadata(CinemaConnection pc, String library, LibraryVideo video) {
             return new Entry(key, title, details, initialProgress, library, video.id(),
                     library.isEmpty() ? pc.address() : library, video.show(), video.season(), video.episode());
@@ -88,13 +97,13 @@ final class OfflineDownloads {
     void removeListener(Runnable listener) { listeners.remove(listener); }
     private void changed() { listeners.forEach(Runnable::run); }
 
-    private static String key(String origin, LibraryVideo video) {
+    private static String key(String origin, Source video) {
         String source = origin + "/" + video.id() + "\n" + video.title() + "\n" + video.details();
         if (!origin.startsWith("http://")) source = origin + "/" + video.id();
         return UUID.nameUUIDFromBytes(source.getBytes(StandardCharsets.UTF_8)).toString();
     }
 
-    Entry find(CinemaConnection connection, LibraryVideo video, String library) {
+    Entry find(CinemaConnection connection, Source video, String library) {
         if (library.isEmpty()) return entries.get(key(connection.address(), video));
         Entry entry = entries.get(key(library, video));
         if (entry != null) return entry;
@@ -118,7 +127,7 @@ final class OfflineDownloads {
             if (selected.origin().equals(entry.origin()) && LibraryBrowser.sameGroup(selected.show(), entry.show())
                     && state(entry) == State.READY) items.add(entry);
         }
-        items.sort(Comparator.comparingInt(Entry::season).thenComparingInt(Entry::episode)
+        items.sort(Comparator.comparingInt((Entry entry) -> LibraryBrowser.seasonOrder(entry.season())).thenComparingInt(Entry::episode)
                 .thenComparing(Entry::title, String.CASE_INSENSITIVE_ORDER).thenComparingLong(Entry::videoId));
         return items;
     }
@@ -145,11 +154,11 @@ final class OfflineDownloads {
         };
     }
 
-    void enqueue(Context context, CinemaConnection connection, LibraryVideo video, String library) throws IOException {
+    void enqueue(Context context, CinemaConnection connection, Source video, String library) throws IOException {
         Entry entry = find(connection, video, library);
         if (entry == null) {
             String origin = library.isEmpty() ? connection.address() : library;
-            entry = new Entry(key(origin, video), video.title(), video.details(), video.isCompleted() ? -1 : video.resumePositionMs(),
+            entry = new Entry(key(origin, video), video.title(), video.details(), video.initialProgress(),
                     library, video.id(), origin, video.show(), video.season(), video.episode());
             saveEntry(entry);
         } else if (state(entry) != State.FAILED) {
@@ -187,18 +196,23 @@ final class OfflineDownloads {
         SharedPreferences.Editor edits = history.edit();
         boolean updated = false;
         for (LibraryVideo video : videos) {
-            Entry entry = find(pc, video, library);
+            Source source = Source.from(video);
+            Entry entry = find(pc, source, library);
             boolean migrate = entry == null && !library.isEmpty();
             if (migrate) {
-                Entry legacy = entries.get(key(pc.address(), video));
-                if (legacy == null && !previousAddress.isEmpty()) legacy = entries.get(key(previousAddress, video));
+                Entry legacy = entries.get(key(pc.address(), source));
+                if (legacy == null && !previousAddress.isEmpty()) legacy = entries.get(key(previousAddress, source));
                 if (legacy == null || !legacy.libraryId().isEmpty()) continue;
                 entry = legacy;
             }
             if (entry == null) continue;
             Entry updatedEntry = entry.withVideoMetadata(pc, library, video);
             if (!updatedEntry.equals(entry)) {
-                try { saveEntry(updatedEntry); entry = updatedEntry; } catch (IOException error) { if (migrate) continue; }
+                try {
+                    saveEntry(updatedEntry);
+                    entry = updatedEntry;
+                    updated = true;
+                } catch (IOException error) { if (migrate) continue; }
             }
             if (library.isEmpty()) continue;
             if (migrate) importLegacy(entry, video);

@@ -27,35 +27,49 @@ import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.view.WindowManager;
+import android.widget.BaseAdapter;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedCallback;
 import android.window.OnBackInvokedDispatcher;
 
+import org.json.JSONException;
 import org.videolan.libvlc.LibVLC;
 import org.videolan.libvlc.Media;
 import org.videolan.libvlc.MediaPlayer;
 import org.videolan.libvlc.util.VLCVideoLayout;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.Future;
+
+import local.mycinema.android.OfflineDownloads.Entry;
+import local.mycinema.android.OfflineDownloads.Source;
+import local.mycinema.android.OfflineDownloads.State;
 
 public final class PlayerActivity extends Activity {
     private static final int MATCH = ViewGroup.LayoutParams.MATCH_PARENT;
     private static final int WRAP = ViewGroup.LayoutParams.WRAP_CONTENT;
     private static final int SEEK_STEPS = 10_000;
-    private record Episode(long id, String title, int season, int number, String downloadKey) {
+    private record Episode(Source source, String downloadKey) {
         String caption() {
-            return number > 0 ? String.format(Locale.ROOT, "S%02d E%02d · %s", season, number, title) : title;
+            if (source.episode() <= 0) return source.title();
+            String number = source.season() == 0 ? String.format(Locale.ROOT, "Special %02d", source.episode())
+                    : String.format(Locale.ROOT, "S%02d E%02d", source.season(), source.episode());
+            return number + " · " + source.title();
         }
     }
+    private record ProfileCatalog(CinemaConnection pc, List<LibraryVideo> videos, boolean progressSync) { }
+    private record EpisodeRow(String heading, Episode episode) { }
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LibVLC engine;
@@ -68,7 +82,19 @@ public final class PlayerActivity extends Activity {
     private CinemaConnection connection;
     private List<Episode> episodes = Collections.emptyList();
     private int episodeIndex = -1;
-    private String showTitle;
+    private LibraryVideo.Group show;
+    private OfflineDownloads downloads;
+    private ProfileCatalog downloadedCatalog;
+    private Future<?> catalogRequest;
+    private boolean catalogLoading;
+    private CinemaConnection attemptedCatalog;
+    private AlertDialog profile;
+    private EpisodeAdapter episodeAdapter;
+    private Button downloadNext;
+    private LinearLayout nextDownloadRow;
+    private TextView nextDownloadTitle;
+    private TextView profileNotice;
+    private final Runnable downloadsChanged = this::downloadsChanged;
     private String downloadKey;
     private DeviceSync devices;
     private String library = "";
@@ -99,7 +125,7 @@ public final class PlayerActivity extends Activity {
     private Button playPause;
     private Button backTen;
     private Button aheadTen;
-    private Button episodeMenu;
+    private Button showButton;
     private Button nextEpisode;
     private Button unlock;
     private OnBackInvokedCallback lockedBack;
@@ -123,45 +149,43 @@ public final class PlayerActivity extends Activity {
                 Bundle episode = new Bundle();
                 episode.putLong("id", item.id());
                 episode.putString("title", item.title());
+                episode.putString("details", item.details());
+                episode.putLong("progress", item.isCompleted() ? -1 : item.resumePositionMs());
                 episode.putInt("season", item.season());
                 episode.putInt("number", item.episode());
                 items.add(episode);
             }
-            intent.putExtra("show", video.show().title()).putParcelableArrayListExtra("episodes", items);
+            intent.putExtra("show", video.show().title()).putExtra("showId", video.show().id())
+                    .putParcelableArrayListExtra("episodes", items);
         }
         return intent;
     }
 
-    static Intent downloadIntent(Context context, OfflineDownloads.Entry download) {
-        return new Intent(context, PlayerActivity.class).putExtra("download", download.key());
+    static Intent downloadIntent(Context context, Entry download, CinemaConnection pc) {
+        Intent intent = new Intent(context, PlayerActivity.class).putExtra("download", download.key());
+        if (pc != null) intent.putExtra("address", pc.address()).putExtra("code", pc.code());
+        return intent;
     }
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         devices = DeviceSync.get(this);
+        downloads = OfflineDownloads.get(this);
+        String address = getIntent().getStringExtra("address");
+        if (address != null) connection = CinemaConnection.fromInput(address, getIntent().getStringExtra("code"));
         String key = state == null ? getIntent().getStringExtra("download") : state.getString("download");
         String title;
         offline = key != null;
         if (offline) {
-            OfflineDownloads.Entry entry = readyDownload(key);
+            Entry entry = readyDownload(key);
             if (entry == null) {
                 finish();
                 return;
             }
             title = entry.title();
             openDownload(entry);
-            if (entry.show() != null) {
-                showTitle = entry.show().title();
-                List<Episode> items = new ArrayList<>();
-                for (OfflineDownloads.Entry item : OfflineDownloads.get(this).episodes(entry)) {
-                    if (key.equals(item.key())) episodeIndex = items.size();
-                    items.add(new Episode(item.videoId(), item.title(), item.season(), item.episode(), item.key()));
-                }
-                episodes = items;
-            }
+            refreshOfflineEpisodes();
         } else {
-            connection = CinemaConnection.fromInput(getIntent().getStringExtra("address"),
-                    getIntent().getStringExtra("code"));
             library = getIntent().getStringExtra("library");
             if (library == null) library = "";
             long id = state == null ? getIntent().getLongExtra("id", 0) : state.getLong("id");
@@ -186,18 +210,34 @@ public final class PlayerActivity extends Activity {
 
     @SuppressWarnings("deprecation")
     private String loadStreamingEpisodes(long id) {
-        showTitle = getIntent().getStringExtra("show");
+        String title = getIntent().getStringExtra("show");
+        if (title != null) show = new LibraryVideo.Group(getIntent().getLongExtra("showId", 0), title);
         ArrayList<Bundle> items = getIntent().getParcelableArrayListExtra("episodes");
         if (items != null) {
             List<Episode> list = new ArrayList<>(items.size());
             for (Bundle item : items) {
                 long episodeId = item.getLong("id");
                 if (id == episodeId) episodeIndex = list.size();
-                list.add(new Episode(episodeId, item.getString("title"), item.getInt("season"), item.getInt("number"), null));
+                Source source = new Source(episodeId, item.getString("title"), item.getString("details", ""), item.getLong("progress"),
+                        show, item.getInt("season"), item.getInt("number"));
+                list.add(new Episode(source, null));
             }
             episodes = list;
         }
-        return episodeIndex < 0 ? getIntent().getStringExtra("title") : episodes.get(episodeIndex).title();
+        return episodeIndex < 0 ? getIntent().getStringExtra("title") : episodes.get(episodeIndex).source().title();
+    }
+
+    private void refreshOfflineEpisodes() {
+        Entry selected = downloads.find(downloadKey);
+        if (selected == null || selected.show() == null) return;
+        show = selected.show();
+        List<Episode> items = new ArrayList<>();
+        episodeIndex = -1;
+        for (Entry item : downloads.episodes(selected)) {
+            if (downloadKey.equals(item.key())) episodeIndex = items.size();
+            items.add(new Episode(item.source(), item.key()));
+        }
+        episodes = items;
     }
 
     private void openStream(long id, String title) {
@@ -206,14 +246,12 @@ public final class PlayerActivity extends Activity {
         history = new PlaybackHistory(this, connection, id, title, getIntent().getBooleanExtra("progressSync", false), library);
     }
 
-    private OfflineDownloads.Entry readyDownload(String key) {
-        OfflineDownloads downloads = OfflineDownloads.get(this);
-        OfflineDownloads.Entry entry = downloads.find(key);
-        return entry != null && downloads.state(entry) == OfflineDownloads.State.READY ? entry : null;
+    private Entry readyDownload(String key) {
+        Entry entry = downloads.find(key);
+        return entry != null && downloads.state(entry) == State.READY ? entry : null;
     }
 
-    private void openDownload(OfflineDownloads.Entry entry) {
-        OfflineDownloads downloads = OfflineDownloads.get(this);
+    private void openDownload(Entry entry) {
         downloadKey = entry.key();
         library = entry.libraryId();
         videoId = entry.videoId();
@@ -256,7 +294,7 @@ public final class PlayerActivity extends Activity {
         LinearLayout.LayoutParams headingParams = new LinearLayout.LayoutParams(0, WRAP, 1);
         headingParams.setMarginStart(dp(12));
         header.addView(heading, headingParams);
-        episodeMenu = headerAction("Episodes", "Show episodes", this::chooseEpisode);
+        showButton = headerAction("Show", "Open show profile", this::openShowProfile);
         headerAction("Lock", "Lock playback controls", () -> setLocked(true));
         root.addView(header, new FrameLayout.LayoutParams(MATCH, WRAP, Gravity.TOP));
 
@@ -302,7 +340,7 @@ public final class PlayerActivity extends Activity {
         backTen = smallControl(transport, "−10", "Back 10 seconds", () -> skip(-10_000));
         playPause = smallControl(transport, "Pause", "Pause", this::togglePlayback);
         aheadTen = smallControl(transport, "+10", "Forward 10 seconds", () -> skip(10_000));
-        nextEpisode = smallControl(transport, "Next", "Next episode", () -> switchEpisode(episodeIndex + 1));
+        nextEpisode = smallControl(transport, "Next", "Next episode", () -> switchEpisode(nextEpisodeIndex(episodes, episodeIndex)));
         nextEpisode.setTextColor(ACCENT);
         smallControl(transport, "Tracks", "Audio and subtitles", this::chooseTrackType);
         smallControl(transport, "⤢", "Rotate player", this::rotate);
@@ -503,6 +541,7 @@ public final class PlayerActivity extends Activity {
 
     private void deviceChanged() {
         DeviceSync.Peer peer = devices.peer();
+        if (profile != null && offline && downloadedCatalog == null) loadDownloadedShow();
         if (peer == null || peer.event() == null || !peer.libraryId().equals(library)) {
             offeredEpoch = null;
             return;
@@ -601,30 +640,266 @@ public final class PlayerActivity extends Activity {
     }
 
     private void updateEpisodeControls() {
-        boolean inShow = episodeIndex >= 0;
-        boolean hasNext = inShow && episodeIndex + 1 < episodes.size();
-        episodeMenu.setVisibility(inShow ? View.VISIBLE : View.GONE);
-        episodeMenu.setEnabled(!preparing);
+        boolean inShow = show != null;
+        boolean hasNext = nextEpisodeIndex(episodes, episodeIndex) >= 0;
+        showButton.setVisibility(inShow ? View.VISIBLE : View.GONE);
+        showButton.setEnabled(!preparing);
         nextEpisode.setVisibility(hasNext ? View.VISIBLE : View.GONE);
         nextEpisode.setEnabled(!preparing);
     }
 
-    private void chooseEpisode() {
-        String[] labels = new String[episodes.size()];
-        for (int i = 0; i < labels.length; i++) {
-            labels[i] = episodes.get(i).caption() + (i == episodeIndex ? " · Current episode" : "");
+    private static int nextEpisodeIndex(List<Episode> items, int current) {
+        if (current < 0 || current + 1 >= items.size()) return -1;
+        int next = current + 1;
+        if (items.get(current).source().season() != 0 && items.get(next).source().season() == 0) return -1;
+        return next;
+    }
+
+    private void openShowProfile() {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(16), 0, dp(16), 0);
+
+        nextDownloadRow = new LinearLayout(this);
+        nextDownloadRow.setGravity(Gravity.CENTER_VERTICAL);
+        nextDownloadRow.setPadding(dp(10), dp(3), dp(6), dp(3));
+        nextDownloadRow.setBackground(shape(this, BACKGROUND, 10));
+        nextDownloadTitle = text(this, "", 13, TEXT, true);
+        nextDownloadTitle.setMaxLines(2);
+        nextDownloadTitle.setEllipsize(TextUtils.TruncateAt.END);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, WRAP, 1);
+        titleParams.setMarginEnd(dp(8));
+        nextDownloadRow.addView(nextDownloadTitle, titleParams);
+        downloadNext = button(this, "Download next episode", true);
+        downloadNext.setTextSize(12);
+        downloadNext.setPadding(dp(9), 0, dp(9), 0);
+        nextDownloadRow.addView(downloadNext);
+        content.addView(nextDownloadRow, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        profileNotice = text(this, "", 13, MUTED, false);
+        profileNotice.setPadding(0, dp(5), 0, dp(4));
+        profileNotice.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        content.addView(profileNotice, new LinearLayout.LayoutParams(MATCH, WRAP));
+
+        ListView list = new ListView(this);
+        list.setDivider(null);
+        list.setSelector(android.R.color.transparent);
+        episodeAdapter = new EpisodeAdapter();
+        list.setAdapter(episodeAdapter);
+        list.setOnItemClickListener((parent, view, position, id) -> {
+            Episode selected = episodeAdapter.getItem(position).episode();
+            if (selected == null || preparing) return;
+            profile.dismiss();
+            playProfileEpisode(selected);
+        });
+        int windowHeight = getWindow().getDecorView().getHeight();
+        int listHeight = Math.max(dp(104), Math.min(dp(520), windowHeight - dp(202)));
+        content.addView(list, new LinearLayout.LayoutParams(MATCH, listHeight));
+        profile = new AlertDialog.Builder(this).setTitle(show.title()).setView(content).setNegativeButton("Close", null).create();
+        profile.setOnDismissListener(dialog -> profile = null);
+        if (!catalogLoading) attemptedCatalog = null;
+        if (offline && downloadedCatalog == null) loadDownloadedShow();
+        refreshProfile();
+        profile.show();
+    }
+
+    private void loadDownloadedShow() {
+        DeviceSync.Peer peer = devices.peer();
+        CinemaConnection pc = peer != null && peer.libraryId().equals(library) ? peer.pc() : connection;
+        if (pc == null || catalogLoading || pc.equals(attemptedCatalog)) return;
+        attemptedCatalog = pc;
+        catalogLoading = true;
+        LibraryVideo.Group requestedShow = show;
+        catalogRequest = CinemaConnection.REQUESTS.submit(() -> {
+            ProfileCatalog result = null;
+            try {
+                CinemaConnection.LibraryResponse response = pc.loadLibrary();
+                if (library.equals(response.deviceSync() ? response.libraryId() : "")) {
+                    List<LibraryVideo> items = LibraryBrowser.episodes(response.videos(), requestedShow);
+                    if (!items.isEmpty()) result = new ProfileCatalog(pc, items, response.progressSync());
+                }
+            } catch (IOException | JSONException ignored) { }
+            ProfileCatalog loaded = result;
+            ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                catalogLoading = false;
+                downloadedCatalog = loaded;
+                refreshProfile();
+            });
+        });
+        refreshProfile();
+    }
+
+    private boolean isCurrent(Episode episode) {
+        return episode.downloadKey() == null ? episode.source().id() == videoId : episode.downloadKey().equals(downloadKey);
+    }
+
+    private CinemaConnection profileConnection() {
+        DeviceSync.Peer peer = devices.peer();
+        if (peer != null && peer.libraryId().equals(library)) return peer.pc();
+        if (!offline) return connection;
+        return downloadedCatalog == null ? null : downloadedCatalog.pc();
+    }
+
+    private void refreshProfile() {
+        if (profile == null) return;
+        List<Episode> items = episodes;
+        if (offline && downloadedCatalog != null) {
+            items = new ArrayList<>(downloadedCatalog.videos().size());
+            for (LibraryVideo item : downloadedCatalog.videos()) items.add(new Episode(Source.from(item), null));
         }
-        new AlertDialog.Builder(this).setTitle(offline ? showTitle + " · Downloaded episodes" : showTitle)
-                .setSingleChoiceItems(labels, episodeIndex, (dialog, index) -> {
-                    dialog.dismiss();
-                    switchEpisode(index);
-                }).setNegativeButton("Close", null).show();
+        int current = -1;
+        for (int i = 0; i < items.size(); i++) {
+            if (isCurrent(items.get(i))) { current = i; break; }
+        }
+        int next = nextEpisodeIndex(items, current);
+        boolean canDownload = !offline || downloadedCatalog != null;
+        nextDownloadRow.setVisibility(canDownload && next >= 0 ? View.VISIBLE : View.GONE);
+        if (canDownload && next >= 0) {
+            Episode upcoming = items.get(next);
+            nextDownloadTitle.setText(upcoming.caption());
+            bindDownloadButton(downloadNext, upcoming, true);
+        }
+        profileNotice.setVisibility(canDownload ? View.GONE : View.VISIBLE);
+        profileNotice.setText(catalogLoading ? "Loading the full show from your PC…"
+                : "Downloaded episodes. Connect to your PC to download more.");
+        episodeAdapter.setEpisodes(items);
+    }
+
+    private void bindDownloadButton(Button button, Episode episode, boolean next) {
+        Source source = episode.source();
+        CinemaConnection pc = profileConnection();
+        Entry entry = pc == null ? null : downloads.find(pc, source, library);
+        State state = entry == null ? null : downloads.state(entry);
+        boolean ready = state == State.READY;
+        String label = next ? "Download next episode" : "Download";
+        if (state == State.FAILED) label = next ? "Retry next download" : "Retry";
+        else if (ready) label = next ? "Next episode downloaded" : "Downloaded";
+        else if (state != null) label = downloads.status(entry);
+        button.setText(label);
+        button.setContentDescription(label + " · " + episode.caption());
+        boolean enabled = pc != null && (state == null || state == State.FAILED);
+        button.setEnabled(enabled);
+        button.setAlpha(enabled ? 1f : 0.68f);
+        button.setOnClickListener(view -> {
+            CinemaConnection target = profileConnection();
+            if (target == null) return;
+            try {
+                downloads.enqueue(this, target, source, library);
+            } catch (IOException error) {
+                Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
+            }
+        });
+    }
+
+    private void playProfileEpisode(Episode selected) {
+        if (isCurrent(selected)) return;
+        for (int i = 0; i < episodes.size(); i++) {
+            Episode item = episodes.get(i);
+            if (selected.equals(item) || selected.downloadKey() == null && selected.source().id() == item.source().id()) {
+                switchEpisode(i);
+                return;
+            }
+        }
+        ProfileCatalog catalog = downloadedCatalog;
+        if (catalog == null) return;
+        for (LibraryVideo video : catalog.videos()) {
+            if (video.id() != selected.source().id()) continue;
+            startActivity(intent(this, profileConnection(), video, catalog.videos(), catalog.progressSync(), library));
+            finish();
+            return;
+        }
+    }
+
+    private void downloadsChanged() {
+        if (offline) {
+            refreshOfflineEpisodes();
+            updateEpisodeControls();
+        }
+        refreshProfile();
+    }
+
+    private final class EpisodeAdapter extends BaseAdapter {
+        private List<Episode> items = Collections.emptyList();
+        private final List<EpisodeRow> rows = new ArrayList<>();
+
+        void setEpisodes(List<Episode> episodes) {
+            if (!items.equals(episodes)) {
+                items = episodes;
+                rows.clear();
+                int season = -1;
+                for (Episode episode : episodes) {
+                    if (episode.source().season() != season) {
+                        season = episode.source().season();
+                        rows.add(new EpisodeRow(LibraryBrowser.seasonTitle(season), null));
+                    }
+                    rows.add(new EpisodeRow(null, episode));
+                }
+            }
+            notifyDataSetChanged();
+        }
+
+        @Override public int getCount() { return rows.size(); }
+        @Override public EpisodeRow getItem(int position) { return rows.get(position); }
+        @Override public long getItemId(int position) { return position; }
+        @Override public int getViewTypeCount() { return 2; }
+        @Override public boolean areAllItemsEnabled() { return false; }
+        @Override public boolean isEnabled(int position) { return rows.get(position).episode() != null; }
+        @Override public int getItemViewType(int position) { return isEnabled(position) ? 1 : 0; }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            EpisodeRow row = getItem(position);
+            if (row.episode() == null) {
+                TextView title = recycled instanceof TextView view ? view : text(PlayerActivity.this, "", 14, ACCENT, true);
+                title.setPadding(dp(3), dp(9), 0, dp(4));
+                if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+                title.setText(row.heading());
+                return title;
+            }
+            ProfileEpisodeView view = recycled instanceof ProfileEpisodeView item ? item : new ProfileEpisodeView();
+            view.bind(row.episode());
+            return view;
+        }
+    }
+
+    private final class ProfileEpisodeView extends LinearLayout {
+        private final TextView title;
+        private final Button download;
+
+        ProfileEpisodeView() {
+            super(PlayerActivity.this);
+            setGravity(Gravity.CENTER_VERTICAL);
+            setMinimumHeight(dp(48));
+            setPadding(dp(7), dp(2), dp(4), dp(2));
+            title = text(PlayerActivity.this, "", 14, TEXT, true);
+            title.setMaxLines(2);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            LayoutParams titleParams = new LayoutParams(0, WRAP, 1);
+            titleParams.setMarginEnd(dp(8));
+            addView(title, titleParams);
+            download = button(PlayerActivity.this, "Download", false);
+            download.setFocusable(false);
+            download.setTextSize(12);
+            download.setPadding(dp(8), 0, dp(8), 0);
+            download.setMaxWidth(dp(110));
+            addView(download, new LayoutParams(WRAP, WRAP));
+        }
+
+        void bind(Episode episode) {
+            boolean playing = isCurrent(episode);
+            title.setText(episode.caption() + (playing ? " · Current episode" : ""));
+            title.setTextColor(playing ? ACCENT : TEXT);
+            actionBackground(this, playing ? SURFACE : Color.TRANSPARENT, 8);
+            boolean canDownload = !offline || downloadedCatalog != null;
+            download.setVisibility(canDownload ? View.VISIBLE : View.GONE);
+            if (canDownload) bindDownloadButton(download, episode, false);
+        }
     }
 
     private void switchEpisode(int index) {
         if (locked || preparing || index == episodeIndex || index < 0 || index >= episodes.size()) return;
         Episode episode = episodes.get(index);
-        OfflineDownloads.Entry download = offline ? readyDownload(episode.downloadKey()) : null;
+        Entry download = offline ? readyDownload(episode.downloadKey()) : null;
         if (offline && download == null) {
             Toast.makeText(this, "This episode is no longer downloaded.", Toast.LENGTH_SHORT).show();
             return;
@@ -641,9 +916,9 @@ public final class PlayerActivity extends Activity {
         releasePlayer();
         releaseAudioFocus();
         if (offline) openDownload(download);
-        else openStream(episode.id(), episode.title());
+        else openStream(episode.source().id(), episode.source().title());
         episodeIndex = index;
-        heading.setText(episode.title());
+        heading.setText(episode.source().title());
         seek.setEnabled(false);
         backTen.setEnabled(false);
         aheadTen.setEnabled(false);
@@ -748,6 +1023,8 @@ public final class PlayerActivity extends Activity {
         super.onResume();
         if (isFinishing()) return;
         active = true;
+        downloads.addListener(downloadsChanged);
+        downloadsChanged();
         devices.observe(deviceChanged);
         if (firstResume) {
             firstResume = false;
@@ -767,6 +1044,7 @@ public final class PlayerActivity extends Activity {
             if (preparing || waitingToPlay) devices.release(library);
         }
         devices.unobserve(deviceChanged);
+        downloads.removeListener(downloadsChanged);
         super.onPause();
     }
 
@@ -780,6 +1058,8 @@ public final class PlayerActivity extends Activity {
 
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
+        if (catalogRequest != null) catalogRequest.cancel(true);
+        if (profile != null) profile.dismiss();
         releaseAudioFocus();
         if (Build.VERSION.SDK_INT >= 33 && lockedBack != null)
             getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(lockedBack);

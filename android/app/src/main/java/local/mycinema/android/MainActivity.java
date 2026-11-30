@@ -518,9 +518,8 @@ public final class MainActivity extends Activity {
             index = 0;
             offset = 0;
         }
-        // Home mixes non-interactive headings and links. Restore its position after layout
-        // so it does not depend on which row ListView can select during a page change.
-        if (browsePage.category() == Category.HOME && searchField.getText().toString().trim().isEmpty()) {
+        // ListView may skip disabled headings when selecting a row during a page change.
+        if (adapter.getItem(index) instanceof Heading) {
             libraryList.smoothScrollToPositionFromTop(index, offset, 0);
         } else {
             libraryList.setSelectionFromTop(index, offset);
@@ -578,12 +577,14 @@ public final class MainActivity extends Activity {
     private void playDownload(Entry entry) {
         if (downloads.state(entry) != State.READY) return;
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(searchField.getWindowToken(), 0);
-        startActivity(PlayerActivity.downloadIntent(this, entry));
+        CinemaConnection pc = connection != null && libraryId.equals(entry.libraryId()) &&
+                (!libraryId.isEmpty() || connection.address().equals(entry.origin())) ? connection : null;
+        startActivity(PlayerActivity.downloadIntent(this, entry, pc));
     }
 
     private void enqueueDownload(LibraryVideo video) {
         try {
-            downloads.enqueue(this, connection, video, libraryId);
+            downloads.enqueue(this, connection, OfflineDownloads.Source.from(video), libraryId);
         } catch (IOException error) {
             Toast.makeText(this, error.getMessage(), Toast.LENGTH_LONG).show();
         }
@@ -760,7 +761,7 @@ public final class MainActivity extends Activity {
             Bitmap image = posters.get(video.posterId());
             row.art.setImageBitmap(image);
             if (image == null) loadPoster(video.posterId());
-            Entry entry = downloads.find(connection, video, libraryId);
+            Entry entry = downloads.find(connection, OfflineDownloads.Source.from(video), libraryId);
             if (entry == null) {
                 row.setDownloadAction("", "Download", () -> enqueueDownload(video));
             } else {
