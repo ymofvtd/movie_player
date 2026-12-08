@@ -12,6 +12,8 @@ public sealed record PlaybackSnapshot(
     long Revision = 0)
 {
     public bool HasMedia => FilePath is not null;
+    public bool IsBuffering { get; init; }
+    public bool AwaitingPlaybackProgress { get; init; }
     public long SessionId { get; init; }
     public IReadOnlyList<PlaybackTrack> AudioTracks { get; init; } = [];
     public IReadOnlyList<PlaybackTrack> SubtitleTracks { get; init; } = [];

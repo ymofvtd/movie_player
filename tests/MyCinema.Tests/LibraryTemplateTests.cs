@@ -117,6 +117,7 @@ public sealed partial class LibraryTemplateTests
                 VerifyOrganizationPosterLayout(artifacts);
                 VerifyPosterCache();
                 VerifyPolishedLayouts(artifacts);
+                VerifyPlaybackLoadingMessage();
                 VerifyNativeVideoOverlay();
                 VerifySegmentActionsLayout(artifacts);
                 VerifyTimingEditorLayout(artifacts);

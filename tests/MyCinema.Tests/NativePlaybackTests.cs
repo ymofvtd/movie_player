@@ -29,8 +29,15 @@ public sealed class NativePlaybackTests : IDisposable
         using var playback = CreatePlayback();
         await playback.InitializeAsync();
         Assert.NotNull(playback.MediaPlayer);
+        var starts = new System.Collections.Concurrent.ConcurrentQueue<PlaybackSnapshot>();
+        playback.Changed += (_, args) =>
+        {
+            if (args.Snapshot.State == PlaybackState.Opening) starts.Enqueue(args.Snapshot);
+        };
         await playback.OpenAsync(path);
         await WaitUntil(() => playback.Current.State == PlaybackState.Playing && playback.Current.CanSeek && playback.Current.DurationMs > 0);
+        await WaitUntil(() => !playback.Current.AwaitingPlaybackProgress && !playback.Current.IsBuffering);
+        Assert.Contains(starts, s => s.AwaitingPlaybackProgress && s.PositionMs == 0);
         Assert.InRange(playback.Current.DurationMs, 11_900, 12_100);
         playback.SetVolume(35);
         playback.SetMute(true);
@@ -41,6 +48,10 @@ public sealed class NativePlaybackTests : IDisposable
         playback.Seek(5000);
         await WaitUntil(() => Math.Abs(playback.MediaPlayer!.Time - 5000) < 200);
         Assert.InRange(playback.Current.PositionMs, 4900, 5100);
+        await playback.PlayAsync();
+        await WaitUntil(() => playback.Current.State == PlaybackState.Playing && playback.Current.PositionMs > 5100 &&
+            !playback.Current.AwaitingPlaybackProgress && !playback.Current.IsBuffering);
+        Assert.Contains(starts, s => s.AwaitingPlaybackProgress && s.PositionMs >= 4900);
         await playback.StopAsync();
         Assert.Equal(PlaybackState.Stopped, playback.Current.State);
         Assert.Equal(0, playback.Current.PositionMs);

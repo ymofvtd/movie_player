@@ -99,6 +99,7 @@ public sealed class PlaybackService : IPlaybackService
             Update(state => state with
             {
                 State = PlaybackState.Opening, FilePath = fullPath, PositionMs = 0,
+                IsBuffering = false, AwaitingPlaybackProgress = true,
                 DurationMs = 0, CanSeek = false, ErrorMessage = null, ErrorDetails = null, SessionId = state.SessionId + 1,
                 AudioTracks = [], SubtitleTracks = [], SecondarySubtitleTracks = [], AudioTrackId = -1,
                 SubtitleTrackId = -1, SecondarySubtitleTrackId = -1, SubtitleOverlay = null, VideoFrameDurationMs = 0
@@ -121,7 +122,9 @@ public sealed class PlaybackService : IPlaybackService
     public Task PlayAsync() => ExecuteAsync(() =>
     {
         if (MediaPlayer is null || !Current.HasMedia) return;
-        if (Current.State is PlaybackState.Stopped or PlaybackState.Ended or PlaybackState.Error)
+        var previousState = Current.State;
+        if (previousState is PlaybackState.Opening or PlaybackState.Playing) return;
+        if (previousState is PlaybackState.Stopped or PlaybackState.Ended or PlaybackState.Error)
         {
             using var media = MediaPlayer.Media;
             media?.AddOption(":start-time=0");
@@ -129,14 +132,18 @@ public sealed class PlaybackService : IPlaybackService
             Interlocked.Exchange(ref _reloadPositionMs, -1);
             _reloadTracks = null;
         }
-        if (Current.State is PlaybackState.Ended or PlaybackState.Error)
+        if (previousState is PlaybackState.Ended or PlaybackState.Error)
         {
             _acceptEvents = false;
             MediaPlayer.Stop();
             Update(state => state with { PositionMs = 0, CanSeek = false, ErrorMessage = null });
         }
         _acceptEvents = true;
-        Update(state => state with { State = PlaybackState.Opening, ErrorMessage = null, ErrorDetails = null });
+        Update(state => state with
+        {
+            State = PlaybackState.Opening, ErrorMessage = null, ErrorDetails = null,
+            AwaitingPlaybackProgress = true, IsBuffering = previousState == PlaybackState.Paused && state.IsBuffering
+        });
         if (!MediaPlayer.Play()) ReportError("Playback could not start. Try opening the file again.");
         ApplyAudio();
     }, "Playback could not start.");
@@ -163,7 +170,7 @@ public sealed class PlaybackService : IPlaybackService
         _preferAudioForInput = _preferEnglishForInput = false;
         Volatile.Write(ref _lastNativeError, null);
         Update(s => s with { State = PlaybackState.Opening, PositionMs = position, CanSeek = false,
-            ErrorMessage = null, ErrorDetails = null });
+            IsBuffering = false, AwaitingPlaybackProgress = true, ErrorMessage = null, ErrorDetails = null });
         using var media = new Media(_engine, saved.FilePath!, FromType.FromPath);
         media.AddOption(":start-time=" + (position / 1000d).ToString("0.###", CultureInfo.InvariantCulture));
         if (saved.State == PlaybackState.Paused) media.AddOption(":start-paused");
@@ -194,7 +201,7 @@ public sealed class PlaybackService : IPlaybackService
         Update(state => state with
         {
             State = state.HasMedia ? PlaybackState.Stopped : PlaybackState.Empty,
-            PositionMs = 0, CanSeek = false, ErrorMessage = null
+            PositionMs = 0, CanSeek = false, ErrorMessage = null, IsBuffering = false, AwaitingPlaybackProgress = false
         });
     }, "Playback could not be stopped.");
 
@@ -554,7 +561,9 @@ public sealed class PlaybackService : IPlaybackService
         lock (_stateLock)
         {
             if (_disposed) return;
-            _current = state = update(_current) with { Revision = _current.Revision + 1 };
+            var next = update(_current);
+            if (ReferenceEquals(next, _current)) return;
+            _current = state = next with { Revision = _current.Revision + 1 };
         }
         Changed?.Invoke(this, new PlaybackChangedEventArgs(state));
     }
@@ -565,6 +574,8 @@ public sealed class PlaybackService : IPlaybackService
         Update(state => state with
         {
             State = preservePlayback && state.HasMedia ? state.State : PlaybackState.Error,
+            IsBuffering = preservePlayback && state.IsBuffering,
+            AwaitingPlaybackProgress = preservePlayback && state.AwaitingPlaybackProgress,
             CanSeek = preservePlayback && state.CanSeek, ErrorMessage = message,
             ErrorDetails = details ?? string.Join(Environment.NewLine, new[] { state.FilePath, Volatile.Read(ref _lastNativeError) }
                 .Where(value => !string.IsNullOrWhiteSpace(value)))
@@ -577,6 +588,15 @@ public sealed class PlaybackService : IPlaybackService
         Update(s => s with { State = PlaybackState.Playing });
         OnOutputReady(sender, e);
     }
+
+    private void OnBuffering(object? sender, MediaPlayerBufferingEventArgs e)
+    {
+        if (!_acceptEvents) return;
+        var buffering = e.Cache < 100;
+        Update(s => s.IsBuffering == buffering || s.State is not (PlaybackState.Opening or PlaybackState.Playing or PlaybackState.Paused)
+            ? s : s with { IsBuffering = buffering });
+    }
+
     private async void OnOutputReady(object? sender, EventArgs e)
     {
         if (!_acceptEvents || _disposed) return;
@@ -609,7 +629,7 @@ public sealed class PlaybackService : IPlaybackService
     private void OnPaused(object? sender, EventArgs e)
     {
         if (!_acceptEvents) return;
-        Update(s => s with { State = PlaybackState.Paused });
+        Update(s => s with { State = PlaybackState.Paused, AwaitingPlaybackProgress = false });
         OnOutputReady(sender, e);
     }
     private void OnEnded(object? sender, EventArgs e)
@@ -620,7 +640,8 @@ public sealed class PlaybackService : IPlaybackService
             ReportError("No playable audio or video was found in this file.");
             return;
         }
-        Update(s => s with { State = PlaybackState.Ended, PositionMs = s.DurationMs, CanSeek = false });
+        Update(s => s with { State = PlaybackState.Ended, PositionMs = s.DurationMs, CanSeek = false,
+            IsBuffering = false, AwaitingPlaybackProgress = false });
     }
     private void OnError(object? sender, EventArgs e)
     {
@@ -633,7 +654,17 @@ public sealed class PlaybackService : IPlaybackService
         var resumePosition = Interlocked.Read(ref _reloadPositionMs);
         if (resumePosition >= 0 && e.Time < resumePosition) return;
         Interlocked.Exchange(ref _reloadPositionMs, -1);
-        Update(s => s with { PositionMs = PlaybackMath.ClampPosition(e.Time, s.DurationMs) });
+        Update(s =>
+        {
+            var position = PlaybackMath.ClampPosition(e.Time, s.DurationMs);
+            // VLC can announce Playing before decoding or reading far enough for the clock to advance.
+            return s with
+            {
+                PositionMs = position,
+                AwaitingPlaybackProgress = s.AwaitingPlaybackProgress &&
+                    (s.State != PlaybackState.Playing || s.IsBuffering || e.Time <= s.PositionMs)
+            };
+        });
     }
     private void OnLengthChanged(object? sender, MediaPlayerLengthChangedEventArgs e)
     {
@@ -650,6 +681,7 @@ public sealed class PlaybackService : IPlaybackService
     private void Subscribe(MediaPlayer player)
     {
         player.Playing += OnPlaying;
+        player.Buffering += OnBuffering;
         player.Paused += OnPaused;
         player.EndReached += OnEnded;
         player.EncounteredError += OnError;
@@ -664,6 +696,7 @@ public sealed class PlaybackService : IPlaybackService
     private void Unsubscribe(MediaPlayer player)
     {
         player.Playing -= OnPlaying;
+        player.Buffering -= OnBuffering;
         player.Paused -= OnPaused;
         player.EndReached -= OnEnded;
         player.EncounteredError -= OnError;

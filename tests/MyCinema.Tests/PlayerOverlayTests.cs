@@ -18,6 +18,45 @@ namespace MyCinema.Tests;
 
 public sealed partial class LibraryTemplateTests
 {
+    private static void VerifyPlaybackLoadingMessage()
+    {
+        using var playback = new PreviewPlayback();
+        using var player = new PlayerViewModel(playback, new PreviewDialogs(),
+            new NavigationService(NullLogger<NavigationService>.Instance), new PreviewDispatcher());
+        var view = new PlayerView { DataContext = player };
+        var window = new Window { Content = view, Width = 960, Height = 600, ShowActivated = false,
+            ShowInTaskbar = false, Left = -20000, Top = 0 };
+        try
+        {
+            window.Show();
+            var loading = Assert.IsType<Border>(view.FindName("PlaybackLoading"));
+            Assert.Equal(Visibility.Collapsed, loading.Visibility);
+            var opening = playback.Current with { State = PlaybackState.Opening, Revision = 1, AwaitingPlaybackProgress = true };
+            playback.Emit(opening);
+            Assert.Equal(Visibility.Collapsed, loading.Visibility);
+            PumpUntil(() => loading.IsVisible);
+
+            var starting = opening with { State = PlaybackState.Playing, Revision = 2 };
+            playback.Emit(starting);
+            Assert.True(loading.IsVisible);
+            var playing = starting with { AwaitingPlaybackProgress = false, Revision = 3 };
+            playback.Emit(playing);
+            PumpUntil(() => !loading.IsVisible);
+
+            var buffering = playing with { IsBuffering = true, Revision = 4 };
+            playback.Emit(buffering);
+            PumpUntil(() => loading.IsVisible);
+            playback.Emit(buffering with { State = PlaybackState.Paused, Revision = 5 });
+            PumpUntil(() => !loading.IsVisible);
+
+            playback.Emit(starting with { Revision = 6 });
+            PumpUntil(() => loading.IsVisible);
+            playback.Emit(starting with { State = PlaybackState.Error, ErrorMessage = "Could not resume.", Revision = 7 });
+            PumpUntil(() => !loading.IsVisible);
+        }
+        finally { window.Close(); }
+    }
+
     // Called on the shared WPF STA thread with the real VLC output and transparent native child.
     private static void VerifyNativeVideoOverlay()
     {

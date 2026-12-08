@@ -161,6 +161,32 @@
             <TextBlock x:Name="SecondarySubtitleText" Text="{Binding SecondarySubtitleText}" FontSize="{Binding SecondarySubtitleFontSize, FallbackValue=36}" Margin="0,2,0,0"
                        Style="{StaticResource SubtitleTextStyle}" />
         </StackPanel>
+        <Border x:Name="PlaybackLoading" Grid.Row="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                IsHitTestVisible="False" Background="{DynamicResource PlayerOverlayBrush}"
+                BorderBrush="{DynamicResource BorderBrush}" BorderThickness="1" CornerRadius="10" Padding="22,12">
+            <Border.Style>
+                <Style TargetType="Border">
+                    <Setter Property="Visibility" Value="Collapsed" />
+                    <Style.Triggers>
+                        <DataTrigger Binding="{Binding IsLoading}" Value="True">
+                            <DataTrigger.EnterActions>
+                                <BeginStoryboard x:Name="ShowPlaybackLoading">
+                                    <Storyboard>
+                                        <ObjectAnimationUsingKeyFrames Storyboard.TargetProperty="Visibility">
+                                            <DiscreteObjectKeyFrame KeyTime="0:0:0.35" Value="{x:Static Visibility.Visible}" />
+                                        </ObjectAnimationUsingKeyFrames>
+                                    </Storyboard>
+                                </BeginStoryboard>
+                            </DataTrigger.EnterActions>
+                            <DataTrigger.ExitActions>
+                                <RemoveStoryboard BeginStoryboardName="ShowPlaybackLoading" />
+                            </DataTrigger.ExitActions>
+                        </DataTrigger>
+                    </Style.Triggers>
+                </Style>
+            </Border.Style>
+            <TextBlock Text="Loading video…" FontSize="17" FontWeight="SemiBold" AutomationProperties.LiveSetting="Polite" />
+        </Border>
         <Grid Grid.Row="1" Visibility="{Binding AreControlsVisible, Converter={StaticResource BooleanToVisibility}}">
             <views:EpisodeSidebar x:Name="EpisodePanel" HorizontalAlignment="Right"
                                   Visibility="{Binding Sidebar.IsVisible, Converter={StaticResource BooleanToVisibility}, FallbackValue=Collapsed}" />

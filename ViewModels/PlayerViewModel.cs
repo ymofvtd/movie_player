@@ -19,6 +19,7 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
     private PlaybackSnapshot _snapshot;
     private double _seekPositionMs;
     private bool _isSeeking;
+    private bool _isPreparingPlayback;
     private bool _isFullscreen;
     private bool _disposed;
     private readonly WatchHistoryService? _history;
@@ -234,6 +235,13 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
     public bool IsPlayingOnAnotherDevice => _devices?.IsPhonePlaying == true;
     public bool IsPlaying => _snapshot.State == PlaybackState.Playing;
     public bool IsOpening => _snapshot.State == PlaybackState.Opening;
+    public bool IsLoading => !HasError && (IsPreparingPlayback || IsOpening ||
+        IsPlaying && (_snapshot.IsBuffering || _snapshot.AwaitingPlaybackProgress));
+    private bool IsPreparingPlayback
+    {
+        get => _isPreparingPlayback;
+        set => SetProperty(ref _isPreparingPlayback, value, nameof(IsLoading));
+    }
     public bool CanSeek => !IsChangingMedia && !IsOpening && _snapshot.CanSeek && _snapshot.DurationMs > 0;
     public bool CanStepFrames => CanSeek && _snapshot.State == PlaybackState.Paused &&
         double.IsFinite(_snapshot.VideoFrameDurationMs) && _snapshot.VideoFrameDurationMs > 0;
@@ -407,16 +415,26 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
         await OpenPathAsync(filePath);
     }
 
-    private Task OpenPathAsync(string filePath, bool startOver = false) =>
-        _devices is not null && File.Exists(filePath)
-            ? WithDesktopPlaybackAsync(claim => OpenLocalAsync(filePath, startOver, claim))
-            : OpenLocalAsync(filePath, startOver, null);
+    private async Task OpenPathAsync(string filePath, bool startOver = false)
+    {
+        var returnOnCancel = _navigation.CurrentDestination != NavigationDestination.Player;
+        IsPreparingPlayback = true;
+        try
+        {
+            _navigation.NavigateTo(NavigationDestination.Player);
+            var available = (_devices is not null || _history is not null) && await Task.Run(() => File.Exists(filePath));
+            Task OpenLocal(long? claim) => OpenLocalAsync(filePath, startOver, available, returnOnCancel, claim);
+            if (_devices is not null && available) await WithDesktopPlaybackAsync(OpenLocal);
+            else await OpenLocal(null);
+        }
+        finally { IsPreparingPlayback = false; }
+    }
 
-    private async Task OpenLocalAsync(string filePath, bool startOver, long? claim)
+    private async Task OpenLocalAsync(string filePath, bool startOver, bool available, bool returnOnCancel, long? claim)
     {
         EpisodeNavigationMessage = null;
         long startPosition = 0;
-        if (_history is not null && File.Exists(filePath))
+        if (_history is not null && available)
         {
             Playback.Pause();
             var progress = await _history.GetProgressAsync(filePath);
@@ -426,16 +444,20 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
             {
                 var choice = settings.ShowResumePrompt ? _dialogs.ChooseResume(Path.GetFileNameWithoutExtension(filePath), progress!.PositionMs)
                     : ResumeChoice.Resume;
-                if (choice == ResumeChoice.Cancel) return;
+                if (choice == ResumeChoice.Cancel)
+                {
+                    if (returnOnCancel && _navigation.CurrentDestination == NavigationDestination.Player) _navigation.GoBack();
+                    return;
+                }
                 if (choice == ResumeChoice.StartOver) await _history.ResetAsync(progress!.MediaFileId);
                 else startPosition = progress!.PositionMs;
             }
         }
-        _navigation.NavigateTo(NavigationDestination.Player);
         await Playback.InitializeAsync();
         await _dispatcher.YieldAsync();
         if (!OwnsPlayback(claim)) return;
         await Playback.OpenAsync(filePath, startPosition);
+        IsPreparingPlayback = false;
         if (!OwnsPlayback(claim) && IsPlayingOnAnotherDevice) await Playback.StopAsync();
         await _segmentLoadTask;
         if (_navigation.CurrentDestination != NavigationDestination.Player) Playback.Pause();
@@ -445,19 +467,24 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
 
     private async Task MoveEpisodeAsync(int direction, bool startOver = false, bool skipFiller = false)
     {
-        foreach (var title in AdjacentTitles(direction))
+        IsPreparingPlayback = true;
+        try
         {
-            if (skipFiller && _library?.Catalog.IsFillerEpisode(title.Id) == true) continue;
-            var files = _library?.Catalog.AvailableEditions(title.Id) ?? Sidebar?.AvailableFiles(title.Id) ?? [];
-            foreach (var file in files)
+            foreach (var title in AdjacentTitles(direction))
             {
-                // Availability may have changed since the last scan; avoid filesystem IO on WPF's thread.
-                if (!await Task.Run(() => File.Exists(file.FilePath))) continue;
-                await OpenPathAsync(file.FilePath, startOver);
-                return;
+                if (skipFiller && _library?.Catalog.IsFillerEpisode(title.Id) == true) continue;
+                var files = _library?.Catalog.AvailableEditions(title.Id) ?? Sidebar?.AvailableFiles(title.Id) ?? [];
+                foreach (var file in files)
+                {
+                    // Availability may have changed since the last scan; avoid filesystem IO on WPF's thread.
+                    if (!await Task.Run(() => File.Exists(file.FilePath))) continue;
+                    await OpenPathAsync(file.FilePath, startOver);
+                    return;
+                }
             }
+            EpisodeNavigationMessage = "No available title in that direction. Reconnect the library drive or rescan in Settings.";
         }
-        EpisodeNavigationMessage = "No available title in that direction. Reconnect the library drive or rescan in Settings.";
+        finally { IsPreparingPlayback = false; }
     }
 
     private void OnSidebarChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
@@ -608,7 +635,9 @@ public sealed class PlayerViewModel : PageViewModel, IDisposable
             Playback.Pause();
             return;
         }
-        await WithDesktopPlaybackAsync(PlayLocalAsync);
+        IsPreparingPlayback = true;
+        try { await WithDesktopPlaybackAsync(PlayLocalAsync); }
+        finally { IsPreparingPlayback = false; }
     }
 
     private async Task PlayLocalAsync(long? claim)
